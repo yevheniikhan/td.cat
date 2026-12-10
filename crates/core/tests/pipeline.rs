@@ -32,9 +32,12 @@ fn run(name: &str, provider: &str) -> Option<(Project, PathBuf, tdcat_core::qa::
 }
 
 fn tempdir() -> PathBuf {
+    // unique per call: parallel tests may start within the same clock tick (Windows)
+    static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let d = std::env::temp_dir().join(format!(
-        "tdcat-test-{}-{}",
+        "tdcat-test-{}-{}-{}",
         std::process::id(),
+        N.fetch_add(1, std::sync::atomic::Ordering::SeqCst),
         std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
     ));
     std::fs::create_dir_all(&d).unwrap();

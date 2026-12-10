@@ -24,7 +24,6 @@ tdcat-mcp = { path = "crates/mcp" }
 tdcat-rebuild = { path = "crates/rebuild" }
 
 anyhow = "1"
-thiserror = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 quick-xml = "0.42"

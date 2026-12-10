@@ -86,3 +86,27 @@ fn xliff_roundtrip_with_reference() {
     assert_eq!(r.updated, 1);
     assert_eq!(p.doc.segment_mut(&first.id).unwrap().status, SegStatus::Reviewed);
 }
+
+#[test]
+fn three_outputs_from_one_ir() {
+    // Mode A (Typst reflow), DOCX flow/fixed, PPTX fixed and raster pages from one translated IR.
+    let Some((p, out, _)) = run("forest_brochure.pdf", "pseudo") else { return };
+    let engine = PdfEngine::load(None).ok();
+    let settings = Settings::default();
+    let dir = out.parent().unwrap();
+    for (fmt, magic) in [("pdf-a", &b"%PDF"[..]), ("docx", b"PK"), ("docx-fixed", b"PK"), ("pptx-fixed", b"PK"), ("typ", b"#set")] {
+        let path = dir.join(format!("out-{fmt}.bin"));
+        let files = core::export_as(&p, fmt, &path, engine.as_ref(), &settings, 72.0).unwrap();
+        let bytes = std::fs::read(&files[0]).unwrap();
+        assert!(bytes.starts_with(magic), "{fmt}");
+    }
+    // Mode A keeps every translated paragraph and reflows into a valid PDF.
+    let r = core::rebuild_pdf(&p, engine.as_ref(), &settings).unwrap();
+    assert!(r.pages >= 1);
+    assert!(r.typst.contains("lang: \"uk\""));
+    let reparsed = engine.as_ref().unwrap().parse(&r.pdf, "a.pdf").unwrap();
+    let text: String = reparsed.segments().map(|s| tdcat_segment::plain_text(&s.source)).collect::<Vec<_>>().join(" ");
+    assert!(text.contains("ЇЄЖ"), "translated text present: {text}");
+    let pngs = core::export_as(&p, "png", &dir.join("page.png"), engine.as_ref(), &settings, 50.0).unwrap();
+    assert_eq!(pngs.len(), 2);
+}

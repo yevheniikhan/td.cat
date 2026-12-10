@@ -413,6 +413,9 @@ struct Walk<'a> {
     /// Replacement mode: locator → (target markup, tags, base rPr).
     replace: Option<&'a BTreeMap<String, (String, Vec<TagDef>, String)>>,
     in_cell: u32,
+    /// Table tracking: (table no., rows seen, cells seen in the current row).
+    tables: u32,
+    cell_stack: Vec<(u32, u32, u32)>,
     title_shape: bool,
     shape_bbox: Option<[f32; 4]>,
 }
@@ -480,7 +483,9 @@ fn walk_nodes(nodes: &mut [Node], w: &mut Walk) {
                 continue;
             }
             let has_text = para.toks.iter().any(|t| matches!(t, Tok::Text { text, .. } if text.chars().any(|c| c.is_alphabetic())));
-            if has_text {
+            // Number-only table cells are kept as locked blocks: mode A rebuilds tables from the IR.
+            let numeric_cell = !has_text && w.in_cell > 0 && para.toks.iter().any(|t| matches!(t, Tok::Text { text, .. } if !text.trim().is_empty()));
+            if has_text || numeric_cell {
                 let (markup, tags, base) = para_to_markup(&para);
                 let kind = kind_for(e, &para, w);
                 let anchor = format!("{}#{}", w.part_name, locator);
@@ -503,8 +508,8 @@ fn walk_nodes(nodes: &mut [Node], w: &mut Walk) {
                     ord: idx,
                     bbox: if w.fl == Flavour::Drawing { w.shape_bbox } else { None },
                     z: 0,
-                    translate: Translate::Yes,
-                    why: None,
+                    translate: if numeric_cell { Translate::No } else { Translate::Yes },
+                    why: if numeric_cell { Some("numbers only".into()) } else { None },
                     lock_hash: None,
                     style: Some(style_id),
                     tags,
@@ -512,6 +517,8 @@ fn walk_nodes(nodes: &mut [Node], w: &mut Walk) {
                     lines: vec![],
                     locator,
                     joiner: " ".into(),
+                    cell: w.cell_stack.last().map(|c| [c.0, c.1.saturating_sub(1), c.2.saturating_sub(1)]).filter(|_| w.in_cell > 0),
+                    level: heading_level(e, w),
                 });
             }
             walk_nodes(&mut e.children, w);
@@ -519,11 +526,25 @@ fn walk_nodes(nodes: &mut [Node], w: &mut Walk) {
         }
         // Context tracking
         let is_cell = e.name == "w:tc" || e.name == "a:tc";
+        let is_tbl = e.name == "w:tbl" || e.name == "a:tbl";
+        if is_tbl {
+            w.tables += 1;
+            w.cell_stack.push((w.tables, 0, 0));
+        }
+        if e.name == "w:tr" || e.name == "a:tr" {
+            if let Some(t) = w.cell_stack.last_mut() {
+                t.1 += 1;
+                t.2 = 0;
+            }
+        }
         let is_sp = e.name == "p:sp";
         let saved_title = w.title_shape;
         let saved_bbox = w.shape_bbox;
         if is_cell {
             w.in_cell += 1;
+            if let Some(t) = w.cell_stack.last_mut() {
+                t.2 += 1;
+            }
         }
         if is_sp {
             let ph = e.find("p:ph").and_then(|p| p.attr("type")).unwrap_or_default();
@@ -534,11 +555,34 @@ fn walk_nodes(nodes: &mut [Node], w: &mut Walk) {
         if is_cell {
             w.in_cell -= 1;
         }
+        if is_tbl {
+            w.cell_stack.pop();
+        }
         if is_sp {
             w.title_shape = saved_title;
             w.shape_bbox = saved_bbox;
         }
     }
+}
+
+/// Outline level of a heading paragraph: `Heading2` → 2, `Title` and slide titles → 1.
+fn heading_level(p: &Elem, w: &Walk) -> Option<u8> {
+    if w.title_shape {
+        return Some(1);
+    }
+    let ppr = p.child(w.fl.ppr())?;
+    if let Some(l) = ppr.find("w:outlineLvl").and_then(|o| o.attr("w:val")).and_then(|v| v.parse::<u8>().ok()) {
+        return Some(l + 1);
+    }
+    let v = ppr.find("w:pStyle")?.attr("w:val")?.to_lowercase();
+    if v.starts_with("title") {
+        return Some(1);
+    }
+    if v.starts_with("heading") || v.contains("заголов") {
+        let d: String = v.chars().filter(|c| c.is_ascii_digit()).collect();
+        return Some(d.parse::<u8>().unwrap_or(1).clamp(1, 6));
+    }
+    None
 }
 
 fn style_from_rpr(rpr: &str, fl: Flavour) -> Style {
@@ -628,8 +672,19 @@ pub fn parse(bytes: &[u8], src_name: &str, kind: DocKind) -> Result<Document> {
         let xml_bytes = &files.iter().find(|(n, _)| *n == name).unwrap().1;
         let xml = String::from_utf8_lossy(xml_bytes).to_string();
         let mut nodes = dom::parse(&xml).with_context(|| format!("parsing {name}"))?;
-        let mut w =
-            Walk { fl, part_name: name.clone(), counter: 0, blocks: vec![], doc: &mut doc, replace: None, in_cell: 0, title_shape: false, shape_bbox: None };
+        let mut w = Walk {
+            fl,
+            part_name: name.clone(),
+            counter: 0,
+            blocks: vec![],
+            doc: &mut doc,
+            replace: None,
+            in_cell: 0,
+            tables: 0,
+            cell_stack: vec![],
+            title_shape: false,
+            shape_bbox: None,
+        };
         walk_nodes(&mut nodes, &mut w);
         let mut blocks = w.blocks;
         for b in blocks.iter_mut() {
@@ -693,6 +748,8 @@ pub fn write(original: &[u8], doc: &Document) -> Result<Vec<u8>> {
             doc: &mut scratch,
             replace: Some(&map),
             in_cell: 0,
+            tables: 0,
+            cell_stack: vec![],
             title_shape: false,
             shape_bbox: None,
         };

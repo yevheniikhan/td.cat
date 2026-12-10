@@ -65,6 +65,29 @@ enum Cmd {
         /// Also save the IR project (*.tdcat.json)
         #[arg(long)]
         save_project: bool,
+        /// PDF assembly mode: B = overlay in place (default), A = full rebuild with reflow (Typst)
+        #[arg(long, default_value = "B")]
+        mode: String,
+        /// Extra outputs from the same IR (comma separated): pdf-a, pdf-b, docx, docx-fixed, pptx-fixed, png, jpg, typ
+        #[arg(long, value_delimiter = ',')]
+        also: Vec<String>,
+    },
+    /// Build another output from a translated project (*.tdcat.json) or a document: PDF mode A
+    /// (reflow), PDF mode B (overlay), DOCX flow/fixed, PPTX fixed, PNG/JPEG pages, Typst source
+    Rebuild {
+        file: PathBuf,
+        /// pdf-a | pdf-b | docx | docx-fixed | pptx-fixed | png | jpg | typ
+        #[arg(short, long, default_value = "pdf-a")]
+        format: String,
+        #[arg(short, long)]
+        out: Option<PathBuf>,
+        /// Raster resolution for png/jpg
+        #[arg(long, default_value_t = 150.0)]
+        dpi: f32,
+        #[arg(long, default_value = "en")]
+        from: String,
+        #[arg(long, default_value = "uk")]
+        to: String,
     },
     /// Export for CAT tools (after TM pre-translation)
     Export {
@@ -209,6 +232,23 @@ fn engine(dir: Option<&Path>, settings: &Settings) -> Option<PdfEngine> {
     PdfEngine::load(d.as_deref()).ok()
 }
 
+/// `report.uk.pdf` + `docx-fixed` → `report.uk.fixed.docx`.
+fn output_name(base: &std::path::Path, fmt: &str) -> PathBuf {
+    let stem = base.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "out".into());
+    let name = match fmt {
+        "pdf-a" => format!("{stem}.reflow.pdf"),
+        "pdf-b" => format!("{stem}.overlay.pdf"),
+        "docx" => format!("{stem}.flow.docx"),
+        "docx-fixed" => format!("{stem}.fixed.docx"),
+        "pptx-fixed" => format!("{stem}.fixed.pptx"),
+        "png" => format!("{stem}.png"),
+        "jpg" => format!("{stem}.jpg"),
+        "typ" => format!("{stem}.typ"),
+        other => format!("{stem}.{other}"),
+    };
+    base.with_file_name(name)
+}
+
 fn need_engine(file: &Path, e: &Option<PdfEngine>) -> Result<()> {
     if DocKind::from_path(file) == Some(DocKind::Pdf) && e.is_none() {
         bail!("{}", PdfEngine::load(None).err().map(|e| e.to_string()).unwrap_or_default());
@@ -275,7 +315,24 @@ fn run(cli: Cli) -> Result<()> {
                 }
             }
         }
-        Cmd::Translate { file, provider, from, to, out, quotes, glossary, deepl_glossary, base_url, include_ask, no_protect_numbers, report, save_project } => {
+        Cmd::Translate {
+            file,
+            provider,
+            from,
+            to,
+            out,
+            quotes,
+            glossary,
+            deepl_glossary,
+            base_url,
+            include_ask,
+            no_protect_numbers,
+            report,
+            save_project,
+            mode,
+            also,
+        } => {
+            settings.mode = mode.to_uppercase();
             let e = engine(cli.pdfium.as_deref(), &settings);
             need_engine(&file, &e)?;
             settings.src_lang = from;
@@ -355,6 +412,30 @@ fn run(cli: Cli) -> Result<()> {
                 p.save_project(&pp)?;
                 println!("project: {}", pp.display());
             }
+            for fmt in also {
+                let out = output_name(&asm.path, &fmt);
+                for f in core::export_as(&p, &fmt, &out, e.as_ref(), &settings, 150.0)? {
+                    println!("also: {}", f.display());
+                }
+            }
+        }
+        Cmd::Rebuild { file, format, out, dpi, from, to } => {
+            let e = engine(cli.pdfium.as_deref(), &settings);
+            settings.src_lang = from;
+            settings.tgt_lang = to;
+            let mut p = Project::open(&file, e.as_ref(), &settings)?;
+            if !file.to_string_lossy().ends_with(".tdcat.json") {
+                // a plain document: reuse the stored translation of the same file
+                let store = Store::open(&Store::default_path())?;
+                core::incremental_reuse(&mut p, &store)?;
+            }
+            let out = out.unwrap_or_else(|| output_name(&p.default_output(), &format));
+            let t = std::time::Instant::now();
+            let files = core::export_as(&p, &format, &out, e.as_ref(), &settings, dpi)?;
+            for f in &files {
+                println!("{}", f.display());
+            }
+            eprintln!("{} file(s) in {:.1} s", files.len(), t.elapsed().as_secs_f32());
         }
         Cmd::Export { file, format, out, from, to } => {
             let e = engine(cli.pdfium.as_deref(), &settings);

@@ -25,6 +25,7 @@ pub use tdcat_ooxml as ooxml;
 pub use tdcat_pdf as pdf;
 pub use tdcat_providers as providers;
 pub use tdcat_qa as qa;
+pub use tdcat_rebuild as rebuild;
 pub use tdcat_store as store;
 
 /// User settings (stored as JSON next to the database).
@@ -424,12 +425,13 @@ pub fn assemble(p: &Project, out: Option<&Path>, engine: Option<&pdf::PdfEngine>
     let out = out.map(Path::to_path_buf).unwrap_or_else(|| p.default_output());
     let mut layout = vec![];
     let bytes = match p.doc.kind {
+        DocKind::Pdf if p.doc.mode == Mode::A => {
+            let r = rebuild_pdf(p, engine, settings)?;
+            r.pdf
+        }
         DocKind::Pdf => {
             let e = engine.ok_or_else(|| anyhow!("PDF assembly needs PDFium"))?;
-            let fonts = pdf::FontSet::discover(if settings.font_override.is_empty() { None } else { Some(Path::new(&settings.font_override)) });
-            if fonts.is_empty() {
-                bail!("no TrueType font with Cyrillic found; set a font in Settings (e.g. C:\\Windows\\Fonts\\arial.ttf)");
-            }
+            let fonts = overlay_fonts(settings)?;
             let (b, rep) = e.assemble_overlay(&p.original, &p.doc, &fonts)?;
             layout = rep
                 .into_iter()
@@ -448,6 +450,110 @@ pub fn assemble(p: &Project, out: Option<&Path>, engine: Option<&pdf::PdfEngine>
     };
     std::fs::write(&out, bytes).with_context(|| format!("writing {}", out.display()))?;
     Ok(Assembled { path: out, layout })
+}
+
+fn overlay_fonts(settings: &Settings) -> Result<pdf::FontSet> {
+    let fonts = pdf::FontSet::discover(if settings.font_override.is_empty() { None } else { Some(Path::new(&settings.font_override)) });
+    if fonts.is_empty() {
+        bail!("no TrueType font with Cyrillic found; set a font in Settings (e.g. C:\\Windows\\Fonts\\arial.ttf)");
+    }
+    Ok(fonts)
+}
+
+/// Mode A result: the reflowed PDF plus the Typst source it was compiled from.
+pub struct Rebuilt {
+    pub pdf: Vec<u8>,
+    pub typst: String,
+    pub pages: usize,
+}
+
+/// Build the semantic model; for PDFs figures are cut from the overlay-translated PDF so the
+/// labels inside diagrams are translated too.
+pub fn rebuild_model(p: &Project, engine: Option<&pdf::PdfEngine>, settings: &Settings) -> Result<rebuild::Model> {
+    let fig_src = match (p.doc.kind, engine) {
+        (DocKind::Pdf, Some(e)) => match overlay_fonts(settings).and_then(|f| e.assemble_overlay(&p.original, &p.doc, &f)) {
+            Ok((b, _)) => Some(b),
+            Err(_) => Some(p.original.clone()),
+        },
+        _ => None,
+    };
+    rebuild::build_model(&p.doc, engine, fig_src.as_deref())
+}
+
+/// Mode A: IR → Typst → new PDF with reflow (works for PDF, DOCX and PPTX sources).
+pub fn rebuild_pdf(p: &Project, engine: Option<&pdf::PdfEngine>, settings: &Settings) -> Result<Rebuilt> {
+    let m = rebuild_model(p, engine, settings)?;
+    let (pdf, typst) = rebuild::typst_out::render_pdf(&m)?;
+    let pages = engine.and_then(|e| e.page_count(&pdf).ok()).unwrap_or(0);
+    Ok(Rebuilt { pdf, typst, pages })
+}
+
+/// Output formats of [`export_as`].
+pub const EXPORT_FORMATS: &[(&str, &str)] = &[
+    ("pdf-a", "PDF, mode A (reflow, Typst)"),
+    ("pdf-b", "PDF, mode B (overlay)"),
+    ("docx", "DOCX, flow (editable)"),
+    ("docx-fixed", "DOCX, fixed layout (one page = one page)"),
+    ("pptx-fixed", "PPTX, one page = one slide"),
+    ("png", "PNG per page"),
+    ("jpg", "JPEG per page"),
+    ("typ", "Typst source"),
+];
+
+/// Produce one output format from the same IR (concept: "three outputs from one IR").
+/// Returns the written files (raster formats write one file per page).
+pub fn export_as(p: &Project, fmt: &str, out: &Path, engine: Option<&pdf::PdfEngine>, settings: &Settings, dpi: f32) -> Result<Vec<PathBuf>> {
+    let need_engine = || engine.ok_or_else(|| anyhow!("this output needs PDFium"));
+    let write = |path: &Path, bytes: &[u8]| -> Result<Vec<PathBuf>> {
+        std::fs::write(path, bytes).with_context(|| format!("writing {}", path.display()))?;
+        Ok(vec![path.to_path_buf()])
+    };
+    match fmt {
+        "pdf-a" => write(out, &rebuild_pdf(p, engine, settings)?.pdf),
+        "typ" => write(out, rebuild_pdf(p, engine, settings)?.typst.as_bytes()),
+        "pdf-b" => {
+            if p.doc.kind != DocKind::Pdf {
+                bail!("mode B overlay applies to PDF sources; use pdf-a for DOCX/PPTX");
+            }
+            let (b, _) = need_engine()?.assemble_overlay(&p.original, &p.doc, &overlay_fonts(settings)?)?;
+            write(out, &b)
+        }
+        "docx" => {
+            let m = rebuild_model(p, engine, settings)?;
+            write(out, &rebuild::docx_flow::render_docx(&m)?)
+        }
+        "docx-fixed" | "pptx-fixed" => {
+            if p.doc.kind != DocKind::Pdf {
+                bail!("fixed layouts are built from PDF sources");
+            }
+            let e = need_engine()?;
+            let fonts = overlay_fonts(settings).unwrap_or_default();
+            let b = if fmt == "docx-fixed" {
+                rebuild::fixed::render_docx_fixed(&p.doc, e, &p.original, &fonts)?
+            } else {
+                rebuild::fixed::render_pptx_fixed(&p.doc, e, &p.original, &fonts)?
+            };
+            write(out, &b)
+        }
+        "png" | "jpg" => {
+            let e = need_engine()?;
+            let pdf_bytes = match (p.doc.kind, p.doc.mode) {
+                (DocKind::Pdf, Mode::B) => e.assemble_overlay(&p.original, &p.doc, &overlay_fonts(settings)?)?.0,
+                _ => rebuild_pdf(p, engine, settings)?.pdf,
+            };
+            let n = e.page_count(&pdf_bytes)?;
+            let stem = out.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "page".into());
+            let mut files = vec![];
+            for i in 0..n {
+                let path = out.with_file_name(format!("{stem}-{:03}.{fmt}", i + 1));
+                let img = e.export_raster(&pdf_bytes, i, dpi, if fmt == "jpg" { Some(90) } else { None })?;
+                std::fs::write(&path, img)?;
+                files.push(path);
+            }
+            Ok(files)
+        }
+        other => bail!("unknown output format {other}; one of: {}", EXPORT_FORMATS.iter().map(|f| f.0).collect::<Vec<_>>().join(", ")),
+    }
 }
 
 /// Run QA.

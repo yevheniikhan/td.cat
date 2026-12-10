@@ -377,6 +377,12 @@ pub struct Block {
     /// Segment separator used when segments are joined back into a block.
     #[serde(default = "default_joiner")]
     pub joiner: String,
+    /// Table cells: `[table, row, column]` within the part (used by mode A to rebuild tables).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cell: Option<[u32; 3]>,
+    /// Headings: outline level (1 = top), when the source states it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub level: Option<u8>,
 }
 
 fn default_joiner() -> String {

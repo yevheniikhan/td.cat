@@ -1,0 +1,22 @@
+[package]
+name = "tdcat-rebuild"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[dependencies]
+tdcat-ir.workspace = true
+tdcat-segment.workspace = true
+tdcat-pdf.workspace = true
+anyhow.workspace = true
+typst = "0.15"
+typst-pdf = "0.15"
+typst-kit = { version = "0.15", features = ["embedded-fonts", "scan-fonts"] }
+image.workspace = true
+typst-layout = "0.15"
+zip.workspace = true
+
+[dev-dependencies]

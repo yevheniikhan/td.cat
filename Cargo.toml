@@ -21,6 +21,7 @@ tdcat-store = { path = "crates/store" }
 tdcat-qa = { path = "crates/qa" }
 tdcat-core = { path = "crates/core" }
 tdcat-mcp = { path = "crates/mcp" }
+tdcat-rebuild = { path = "crates/rebuild" }
 
 anyhow = "1"
 thiserror = "2"
@@ -41,7 +42,7 @@ reqwest = { version = "0.13", default-features = false, features = ["blocking", 
 clap = { version = "4", features = ["derive"] }
 eframe = "0.38"
 rfd = "0.18"
-image = { version = "0.25", default-features = false, features = ["png"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 tempfile = "3"
 
 [profile.release]

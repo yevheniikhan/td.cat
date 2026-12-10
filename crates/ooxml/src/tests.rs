@@ -72,9 +72,12 @@ fn docx_extract_normalises_runs() {
     // Tracked changes: deletion opaque, insertion as container.
     let c = &story.blocks[2];
     assert!(c.source().contains("<x id=\"1\"/><g id=\"2\">91.4%</g>"), "{}", c.source());
-    // Table cell, number-only cell has no letters → not a block.
+    // Table cells carry [table, row, column]; a number-only cell is a locked block (kept for mode A tables).
     assert_eq!(story.blocks[3].kind, BlockKind::TableCell);
-    assert_eq!(story.blocks.len(), 5);
+    assert_eq!(story.blocks[3].cell, Some([1, 0, 0]));
+    assert_eq!(story.blocks[4].translate, Translate::No);
+    assert_eq!(story.blocks[4].cell, Some([1, 0, 1]));
+    assert_eq!(story.blocks.len(), 6);
     // Header part.
     assert_eq!(d.parts.iter().find(|p| p.kind == PartKind::Header).unwrap().blocks[0].kind, BlockKind::PageHeader);
 }
@@ -97,7 +100,7 @@ fn docx_write_translation_keeps_tags_and_images() {
         b.segments[0].target = Some("Зміну лісового покриву оцінено за <g id=\"1\">NDVI</g> та EVI.".into());
         // Provider lost the image tag x5 on purpose.
         b.segments[1].target = Some("Див. <g id=\"2\"><g id=\"3\">портал</g></g>.<x id=\"4\"/>".into());
-        let e = &mut d.parts[0].blocks[4];
+        let e = &mut d.parts[0].blocks[5];
         e.segments[0].target = Some("Він сказав \"це нормально\".".into());
     }
     let out = write(&pkg, &d).unwrap();

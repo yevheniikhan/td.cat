@@ -27,11 +27,14 @@ pub mod layout;
 
 pub use fonts::FontSet;
 
-/// A loaded PDFium library.
+/// A loaded PDFium library. PDFium can be bound only once per process, so the binding is a
+/// process-wide singleton and every `PdfEngine` shares it.
 pub struct PdfEngine {
-    pdfium: Pdfium,
+    pdfium: &'static Pdfium,
     pub library_path: String,
 }
+
+static PDFIUM: std::sync::OnceLock<(Pdfium, String)> = std::sync::OnceLock::new();
 
 /// Directories searched for the PDFium shared library.
 pub fn pdfium_search_dirs(extra: Option<&Path>) -> Vec<PathBuf> {
@@ -57,26 +60,36 @@ pub fn pdfium_search_dirs(extra: Option<&Path>) -> Vec<PathBuf> {
 impl PdfEngine {
     /// Bind to PDFium: first next to the executable / given dir, then the system library.
     pub fn load(extra: Option<&Path>) -> Result<Self> {
+        if let Some((p, path)) = PDFIUM.get() {
+            return Ok(PdfEngine { pdfium: p, library_path: path.clone() });
+        }
+        let mut bound = None;
         for d in pdfium_search_dirs(extra) {
             let p = Pdfium::pdfium_platform_library_name_at_path(&d);
             if p.exists() {
                 if let Ok(b) = Pdfium::bind_to_library(&p) {
-                    return Ok(PdfEngine { pdfium: Pdfium::new(b), library_path: p.display().to_string() });
+                    bound = Some((b, p.display().to_string()));
+                    break;
                 }
             }
         }
-        match Pdfium::bind_to_system_library() {
-            Ok(b) => Ok(PdfEngine { pdfium: Pdfium::new(b), library_path: "system".into() }),
-            Err(e) => bail!(
-                "PDFium library not found ({e}). Download pdfium for your platform from \
-                 https://github.com/bblanchon/pdfium-binaries/releases (chromium/8179) and put \
-                 pdfium.dll next to tdcat.exe, or set TDCAT_PDFIUM_DIR"
-            ),
-        }
+        let (b, path) = match bound {
+            Some(x) => x,
+            None => match Pdfium::bind_to_system_library() {
+                Ok(b) => (b, "system".to_string()),
+                Err(e) => bail!(
+                    "PDFium library not found ({e}). Download pdfium for your platform from \
+                     https://github.com/bblanchon/pdfium-binaries/releases (chromium/8179) and put \
+                     pdfium.dll next to tdcat.exe, or set TDCAT_PDFIUM_DIR"
+                ),
+            },
+        };
+        let (p, path) = PDFIUM.get_or_init(|| (Pdfium::new(b), path));
+        Ok(PdfEngine { pdfium: p, library_path: path.clone() })
     }
 
     pub fn pdfium(&self) -> &Pdfium {
-        &self.pdfium
+        self.pdfium
     }
 
     /// Render a page to RGBA for previews and visual QA.
@@ -86,6 +99,59 @@ impl PdfEngine {
         let cfg = PdfRenderConfig::new().set_target_width(width_px);
         let img = p.render_with_config(&cfg)?.as_image()?;
         Ok(img.to_rgba8())
+    }
+
+    /// Render a page region (`[x0, y0, x1, y1]` in pt, top-left origin) at `dpi`.
+    pub fn render_region(&self, bytes: &[u8], page: usize, region: [f32; 4], dpi: f32) -> Result<image::RgbaImage> {
+        let doc = self.pdfium.load_pdf_from_byte_slice(bytes, None)?;
+        let p = doc.pages().get(page as PdfPageIndex)?;
+        let w_pt = p.width().value;
+        let h_pt = p.height().value;
+        let width_px = (w_pt * dpi / 72.0).round().max(1.0) as i32;
+        let cfg = PdfRenderConfig::new().set_target_width(width_px);
+        let img = p.render_with_config(&cfg)?.as_image()?.to_rgba8();
+        let sx = img.width() as f32 / w_pt;
+        let sy = img.height() as f32 / h_pt;
+        let x0 = (region[0].max(0.0) * sx).floor() as u32;
+        let y0 = (region[1].max(0.0) * sy).floor() as u32;
+        let x1 = ((region[2] * sx).ceil() as u32).min(img.width());
+        let y1 = ((region[3] * sy).ceil() as u32).min(img.height());
+        if x1 <= x0 || y1 <= y0 {
+            bail!("empty region");
+        }
+        Ok(image::imageops::crop_imm(&img, x0, y0, x1 - x0, y1 - y0).to_image())
+    }
+
+    /// A copy of the PDF without any text objects (backgrounds for fixed DOCX/PPTX and
+    /// for comparing non-text zones).
+    pub fn strip_text(&self, bytes: &[u8]) -> Result<Vec<u8>> {
+        let doc = self.pdfium.load_pdf_from_byte_slice(bytes, None)?;
+        for mut page in doc.pages().iter() {
+            let idx: Vec<usize> = page.objects().iter().enumerate().filter(|(_, o)| o.as_text_object().is_some()).map(|(i, _)| i).collect();
+            for i in idx.into_iter().rev() {
+                page.objects_mut().remove_object_at_index(i)?;
+            }
+            page.regenerate_content()?;
+        }
+        Ok(doc.save_to_bytes()?)
+    }
+
+    /// Encode a page as PNG or JPEG at `dpi` (layer 15b: raster export).
+    pub fn export_raster(&self, bytes: &[u8], page: usize, dpi: f32, jpeg_quality: Option<u8>) -> Result<Vec<u8>> {
+        let doc = self.pdfium.load_pdf_from_byte_slice(bytes, None)?;
+        let p = doc.pages().get(page as PdfPageIndex)?;
+        let width_px = (p.width().value * dpi / 72.0).round().max(1.0) as i32;
+        let img = p.render_with_config(&PdfRenderConfig::new().set_target_width(width_px))?.as_image()?;
+        let rgb = image::DynamicImage::ImageRgb8(img.to_rgb8());
+        let mut out = std::io::Cursor::new(Vec::new());
+        match jpeg_quality {
+            Some(q) => {
+                let enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, q);
+                rgb.write_with_encoder(enc)?;
+            }
+            None => rgb.write_to(&mut out, image::ImageFormat::Png)?,
+        }
+        Ok(out.into_inner())
     }
 
     pub fn page_count(&self, bytes: &[u8]) -> Result<usize> {
@@ -134,6 +200,10 @@ impl PdfEngine {
                 let name = font.name();
                 let fill = t.fill_color().ok();
                 let size = t.scaled_font_size().value;
+                let italic = font.is_italic() || {
+                    let n = name.to_lowercase();
+                    n.contains("italic") || n.contains("oblique")
+                };
                 let bold = name.to_lowercase().contains("bold")
                     || matches!(
                         font.weight(),
@@ -154,7 +224,7 @@ impl PdfEngine {
                     size: if size > 0.0 { size } else { (tp - b).abs() },
                     font: name,
                     bold,
-                    italic: font.is_italic(),
+                    italic,
                     color: fill.map(|c| Color::Rgb(c.red(), c.green(), c.blue())).unwrap_or(Color::Rgb(0, 0, 0)),
                 });
             }
@@ -183,7 +253,7 @@ impl PdfEngine {
                 });
                 let text = rb.text();
                 let anchor = format!("{part_name}#b:{bi}");
-                let markup = seg::escape(&text);
+                let (markup, tags) = if rb.translate == Translate::Yes { rb.markup((dom.bold, dom.italic)) } else { (seg::escape(&text), vec![]) };
                 let segments = seg::split_sentences(&markup)
                     .into_iter()
                     .enumerate()
@@ -207,11 +277,13 @@ impl PdfEngine {
                     why: rb.why.clone(),
                     lock_hash: if rb.translate == Translate::Yes { None } else { Some(text_hash(&text)) },
                     style: Some(style_id),
-                    tags: vec![],
+                    tags,
                     segments,
                     lines,
                     locator: format!("objs:{}", objs.join(",")),
                     joiner: " ".into(),
+                    cell: None,
+                    level: None,
                 });
             }
             doc.parts.push(Part {
@@ -242,13 +314,21 @@ impl PdfEngine {
             if todo.is_empty() {
                 continue;
             }
-            // Load the fonts we need (once per document).
+            // Load the fonts we need (once per document): the block face plus the faces of its
+            // inline bold/italic runs.
             for b in &todo {
                 let st = b.style.as_deref().and_then(|s| doc.style(s)).cloned().unwrap_or_default();
-                let face = fonts.pick(&st);
-                if !tokens.contains_key(&face.key) {
-                    let t = pdf.fonts_mut().load_true_type_from_bytes(&face.bytes, true).map_err(|e| anyhow!("loading font {}: {e}", face.key))?;
-                    tokens.insert(face.key.clone(), t);
+                let mut wanted = vec![fonts.pick(&st)];
+                for t in &b.tags {
+                    if let Some(f) = label_flag(&t.label, (st.bold, st.italic)) {
+                        wanted.push(fonts.pick(&Style { bold: f.0, italic: f.1, ..st.clone() }));
+                    }
+                }
+                for face in wanted {
+                    if !tokens.contains_key(&face.key) {
+                        let t = pdf.fonts_mut().load_true_type_from_bytes(&face.bytes, true).map_err(|e| anyhow!("loading font {}: {e}", face.key))?;
+                        tokens.insert(face.key.clone(), t);
+                    }
                 }
             }
             let mut page = pdf.pages().get(pno as PdfPageIndex)?;
@@ -264,12 +344,14 @@ impl PdfEngine {
                 let st = b.style.as_deref().and_then(|s| doc.style(s)).cloned().unwrap_or_default();
                 let face = fonts.pick(&st);
                 let token = tokens[&face.key];
-                let mut target = seg::plain_text(&b.target());
+                let mut markup = b.target();
                 if doc.quote_policy.name != "preserve" {
                     let q = &doc.quote_policy;
-                    target = seg::apply_quotes(&seg::escape(&target), q.open, q.close, q.inner_open, q.inner_close, q.apostrophe);
-                    target = seg::plain_text(&target);
+                    markup = seg::apply_quotes(&markup, q.open, q.close, q.inner_open, q.inner_close, q.apostrophe);
                 }
+                let dominant = (st.bold, st.italic);
+                let styled = styled_chars(&markup, &b.tags, dominant);
+                let target: String = styled.iter().map(|c| c.0).collect();
                 let bbox = b.bbox.unwrap_or([0.0, 0.0, 100.0, 100.0]);
                 let size0 = st.size_pt.unwrap_or(10.0);
                 let pitch = layout::line_pitch(&b.lines).unwrap_or(size0 * 1.2);
@@ -284,19 +366,29 @@ impl PdfEngine {
                 };
                 // First baseline: keep the original first baseline when we have it.
                 let first_base = b.lines.first().map(|l| l.baseline).unwrap_or(bbox[1] + fit.size);
+                let mut cursor = 0usize;
                 for (i, line) in fit.lines.iter().enumerate() {
                     if line.is_empty() {
                         continue;
                     }
                     let y_top = first_base + i as f32 * fit.size * fit.leading;
-                    let lw = face.measure(line, fit.size);
-                    let x = match align {
+                    // Inline formatting: split the line into runs of equal bold/italic.
+                    let runs = line_runs(line, &styled, &mut cursor, dominant);
+                    let run_face = |f: (bool, bool)| if f == dominant { face } else { fonts.pick(&Style { bold: f.0, italic: f.1, ..st.clone() }) };
+                    let lw: f32 = runs.iter().map(|(t, f)| run_face(*f).measure(t, fit.size)).sum();
+                    let mut x = match align {
                         layout::Align::Center => bbox[0] + ((bbox[2] - bbox[0]) - lw) / 2.0,
                         layout::Align::Right => bbox[2] - lw,
                         layout::Align::Left => bbox[0],
                     };
-                    let mut obj = page.objects_mut().create_text_object(PdfPoints::new(x), PdfPoints::new(h - y_top), line, token, PdfPoints::new(fit.size))?;
-                    obj.set_fill_color(color)?;
+                    for (text, f) in runs {
+                        let rf = run_face(f);
+                        let tok = tokens.get(&rf.key).copied().unwrap_or(token);
+                        let mut obj =
+                            page.objects_mut().create_text_object(PdfPoints::new(x), PdfPoints::new(h - y_top), &text, tok, PdfPoints::new(fit.size))?;
+                        obj.set_fill_color(color)?;
+                        x += rf.measure(&text, fit.size);
+                    }
                 }
                 reports.push(FitReport {
                     block: b.id.clone(),
@@ -314,6 +406,87 @@ impl PdfEngine {
         let out = pdf.save_to_bytes()?;
         Ok((out, reports))
     }
+}
+
+/// Bold/italic flags a PDF inline tag stands for (`None` for tags that don't change style).
+fn label_flag(label: &str, dominant: (bool, bool)) -> Option<(bool, bool)> {
+    let parts: Vec<&str> = label.split('+').collect();
+    if parts == ["r"] {
+        return Some((false, false));
+    }
+    let b = parts.contains(&"b");
+    let i = parts.contains(&"i");
+    if !b && !i {
+        return None;
+    }
+    let _ = dominant;
+    Some((b, i))
+}
+
+/// Target markup → characters with their bold/italic flag (whitespace collapsed like the
+/// word wrapper sees it).
+fn styled_chars(markup: &str, tags: &[TagDef], dominant: (bool, bool)) -> Vec<(char, (bool, bool))> {
+    let mut stack: Vec<(bool, bool)> = vec![dominant];
+    let mut out: Vec<(char, (bool, bool))> = vec![];
+    for it in seg::parse(markup) {
+        match it {
+            seg::Inline::Text(t) => {
+                let f = *stack.last().unwrap();
+                for c in t.chars() {
+                    if c.is_whitespace() && c != '\n' {
+                        if out.last().map_or(false, |l| l.0 != ' ' && l.0 != '\n') {
+                            out.push((' ', f));
+                        }
+                    } else {
+                        out.push((c, f));
+                    }
+                }
+            }
+            seg::Inline::Open(id) => {
+                let cur = *stack.last().unwrap();
+                let f = tags.iter().find(|t| t.id == id).and_then(|t| label_flag(&t.label, dominant)).unwrap_or(cur);
+                stack.push(f);
+            }
+            seg::Inline::Close(_) => {
+                if stack.len() > 1 {
+                    stack.pop();
+                }
+            }
+            seg::Inline::Empty(_) => {}
+        }
+    }
+    while out.first().map_or(false, |c| c.0 == ' ') {
+        out.remove(0);
+    }
+    out
+}
+
+/// Map one wrapped line back onto the styled characters (advancing `cursor`) and split it
+/// into runs of equal style.
+fn line_runs(line: &str, styled: &[(char, (bool, bool))], cursor: &mut usize, dominant: (bool, bool)) -> Vec<(String, (bool, bool))> {
+    let mut runs: Vec<(String, (bool, bool))> = vec![];
+    let mut last = dominant;
+    for c in line.chars() {
+        let f = if c.is_whitespace() {
+            last
+        } else {
+            // skip whitespace in the source sequence, then match this character
+            while *cursor < styled.len() && styled[*cursor].0.is_whitespace() {
+                *cursor += 1;
+            }
+            let f = styled.get(*cursor).map(|s| s.1).unwrap_or(last);
+            if styled.get(*cursor).map_or(false, |s| s.0 == c) {
+                *cursor += 1;
+            }
+            f
+        };
+        last = f;
+        match runs.last_mut() {
+            Some(r) if r.1 == f => r.0.push(c),
+            _ => runs.push((c.to_string(), f)),
+        }
+    }
+    runs
 }
 
 /// How a block was fitted (feeds the QA "positions/overflow" gate).
@@ -394,6 +567,44 @@ impl RawLine {
     }
 }
 
+type Flag = (bool, bool); // (bold, italic)
+
+impl RawLine {
+    /// Same as `text()`, but every character carries the bold/italic flag of its span.
+    fn styled(&self) -> Vec<(char, Flag)> {
+        let mut spans = self.spans.clone();
+        spans.sort_by(|a, b| a.x0.partial_cmp(&b.x0).unwrap());
+        let mut raw: Vec<(char, Flag)> = vec![];
+        let mut last_x1: Option<f32> = None;
+        for sp in &spans {
+            let f = (sp.bold, sp.italic);
+            if let Some(x1) = last_x1 {
+                let gap = sp.x0 - x1;
+                if gap > sp.size * 0.15 && !raw.last().map_or(false, |c| c.0 == ' ') && !sp.text.starts_with(' ') {
+                    raw.push((' ', f));
+                }
+            }
+            raw.extend(sp.text.chars().map(|c| (c, f)));
+            last_x1 = Some(sp.x1);
+        }
+        // collapse whitespace like split_whitespace().join(" ")
+        let mut out: Vec<(char, Flag)> = vec![];
+        for (c, f) in raw {
+            if c.is_whitespace() {
+                if !out.is_empty() && out.last().map_or(false, |l| l.0 != ' ') {
+                    out.push((' ', out.last().unwrap().1));
+                }
+            } else {
+                out.push((c, f));
+            }
+        }
+        while out.last().map_or(false, |l| l.0 == ' ') {
+            out.pop();
+        }
+        out
+    }
+}
+
 #[derive(Clone, Debug)]
 struct RawBlock {
     lines: Vec<RawLine>,
@@ -430,6 +641,65 @@ impl RawBlock {
         }
         out
     }
+    fn styled(&self) -> Vec<(char, Flag)> {
+        let mut out: Vec<(char, Flag)> = vec![];
+        for l in &self.lines {
+            let t = l.styled();
+            if out.last().map_or(false, |c| c.0 == '-') && t.first().map_or(false, |c| c.0.is_lowercase()) {
+                out.pop();
+                out.extend(t);
+            } else {
+                if !out.is_empty() {
+                    let f = out.last().unwrap().1;
+                    out.push((' ', f));
+                }
+                out.extend(t);
+            }
+        }
+        out
+    }
+    /// Block markup with inline formatting: runs whose bold/italic differ from the dominant
+    /// style become `<g>` tags labelled `b`, `i`, `b+i` or `r` (regular inside bold text).
+    fn markup(&self, dominant: Flag) -> (String, Vec<TagDef>) {
+        let chars = self.styled();
+        let mut runs: Vec<(String, Flag)> = vec![];
+        for (c, f) in chars {
+            // spaces never start a new run
+            let f = if c == ' ' { runs.last().map(|r| r.1).unwrap_or(f) } else { f };
+            match runs.last_mut() {
+                Some(r) if r.1 == f => r.0.push(c),
+                _ => runs.push((c.to_string(), f)),
+            }
+        }
+        let styled_runs = runs.iter().filter(|r| r.1 != dominant && r.0.chars().any(|c| c.is_alphanumeric())).count();
+        if styled_runs == 0 {
+            let text: String = runs.iter().map(|r| r.0.as_str()).collect();
+            return (seg::escape(&text), vec![]);
+        }
+        let mut markup = String::new();
+        let mut tags = vec![];
+        for (text, f) in runs {
+            if f == dominant || !text.chars().any(|c| c.is_alphanumeric()) {
+                markup.push_str(&seg::escape(&text));
+                continue;
+            }
+            let lead = text.len() - text.trim_start().len();
+            let trail = text.len() - text.trim_end().len();
+            let core = &text[lead..text.len() - trail];
+            let id = (tags.len() + 1).to_string();
+            let label = match f {
+                (true, true) => "b+i",
+                (true, false) => "b",
+                (false, true) => "i",
+                (false, false) => "r",
+            };
+            markup.push_str(&text[..lead]);
+            markup.push_str(&format!("<g id=\"{id}\">{}</g>", seg::escape(core)));
+            markup.push_str(&text[text.len() - trail..]);
+            tags.push(TagDef { id, kind: TagKind::G, label: label.into(), style: None, raw_open: None, raw_close: None });
+        }
+        (markup, tags)
+    }
     fn dominant(&self) -> Span {
         let mut by: HashMap<(String, i32, bool, bool), usize> = HashMap::new();
         let mut first: HashMap<(String, i32, bool, bool), Span> = HashMap::new();
@@ -450,31 +720,52 @@ fn overlap(a0: f32, a1: f32, b0: f32, b1: f32) -> f32 {
 fn group_blocks(spans: &[Span]) -> Vec<RawBlock> {
     // Lines: spans whose vertical extents overlap ≥ 50 % of the smaller height.
     let mut sorted: Vec<Span> = spans.to_vec();
-    sorted.sort_by(|a, b| (a.y0 + a.y1).partial_cmp(&(b.y0 + b.y1)).unwrap().then(a.x0.partial_cmp(&b.x0).unwrap()));
-    let mut lines: Vec<RawLine> = vec![];
+    if std::env::var_os("TDCAT_DEBUG_SPANS").is_some() {
+        for s in &sorted {
+            eprintln!(
+                "span obj={} x={:.1}-{:.1} y={:.1}-{:.1} base={:.1} size={:.2} b={} i={} font={} {:?}",
+                s.obj, s.x0, s.x1, s.y0, s.y1, s.base_y, s.size, s.bold, s.italic, s.font, s.text
+            );
+        }
+    }
+    // 1) rows: spans on (almost) the same baseline, or overlapping vertically by ≥ 50 % of the
+    //    smaller height (superscripts, mixed sizes)
+    sorted.sort_by(|a, b| a.base_y.partial_cmp(&b.base_y).unwrap().then(a.x0.partial_cmp(&b.x0).unwrap()));
+    let mut rows: Vec<Vec<Span>> = vec![];
     for s in sorted {
         let sh = s.y1 - s.y0;
         let mut placed = false;
-        for l in lines.iter_mut().rev().take(6) {
-            let lb = l.bbox();
-            let lh = lb[3] - lb[1];
-            let v = overlap(lb[1], lb[3], s.y0, s.y1);
-            // same line if vertical overlap and horizontally adjacent (not another column)
-            let hgap = if s.x0 > lb[2] {
-                s.x0 - lb[2]
-            } else if lb[0] > s.x1 {
-                lb[0] - s.x1
-            } else {
-                0.0
-            };
-            if v >= 0.5 * sh.min(lh) && hgap < s.size * 1.0 {
-                l.spans.push(s.clone());
+        for r in rows.iter_mut().rev().take(4) {
+            let (ry0, ry1) = r.iter().fold((f32::MAX, f32::MIN), |acc, x| (acc.0.min(x.y0), acc.1.max(x.y1)));
+            let rbase = r[0].base_y;
+            let same_base = (s.base_y - rbase).abs() < 0.35 * s.size.max(1.0);
+            let v = overlap(ry0, ry1, s.y0, s.y1);
+            if same_base || v >= 0.5 * sh.min(ry1 - ry0) {
+                r.push(s.clone());
                 placed = true;
                 break;
             }
         }
         if !placed {
-            lines.push(RawLine { spans: vec![s] });
+            rows.push(vec![s]);
+        }
+    }
+    // 2) lines: split each row left to right at gaps wider than the font size (columns)
+    let mut lines: Vec<RawLine> = vec![];
+    for mut r in rows {
+        r.sort_by(|a, b| a.x0.partial_cmp(&b.x0).unwrap());
+        let mut cur = RawLine::default();
+        let mut right = f32::MIN;
+        for s in r {
+            if !cur.spans.is_empty() && s.x0 - right > s.size.max(1.0) * 1.0 {
+                lines.push(std::mem::take(&mut cur));
+                right = f32::MIN;
+            }
+            right = right.max(s.x1);
+            cur.spans.push(s);
+        }
+        if !cur.spans.is_empty() {
+            lines.push(cur);
         }
     }
     lines.sort_by(|a, b| a.bbox()[1].partial_cmp(&b.bbox()[1]).unwrap());
@@ -523,6 +814,7 @@ fn looks_like_code(t: &str) -> Option<&'static str> {
     }
     if compact.len() >= 15
         && compact.starts_with(|c: char| c.is_ascii_uppercase())
+        && compact.is_ascii()
         && compact[..2].chars().all(|c| c.is_ascii_uppercase())
         && compact[2..].chars().all(|c| c.is_ascii_alphanumeric())
     {

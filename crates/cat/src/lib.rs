@@ -464,6 +464,8 @@ mod tests {
                 lines: vec![],
                 locator: "p:0".into(),
                 joiner: " ".into(),
+                cell: None,
+                level: None,
             }],
         });
         d

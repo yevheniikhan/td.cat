@@ -16,6 +16,7 @@ tdcat-providers.workspace = true
 tdcat-cat.workspace = true
 tdcat-store.workspace = true
 tdcat-qa.workspace = true
+tdcat-rebuild.workspace = true
 anyhow.workspace = true
 serde.workspace = true
 serde_json.workspace = true

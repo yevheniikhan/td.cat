@@ -12,6 +12,8 @@ use tdcat_ir::*;
 use tdcat_providers::ProviderConfig;
 use tdcat_segment as seg;
 
+mod extra;
+
 // Palette: paper and ink; gold (from the logo) for warnings, oxblood for errors. No rounding anywhere.
 const PAPER: Color32 = Color32::from_rgb(245, 243, 238);
 const SHEET: Color32 = Color32::from_rgb(255, 255, 255);
@@ -217,6 +219,7 @@ enum Msg {
     Opened(Box<Project>, String),
     Translated(Box<Project>, String),
     Built(Box<Project>, PathBuf, Vec<qa::LayoutInfo>, Option<Vec<u8>>),
+    Exported(Box<Project>, Vec<PathBuf>, Option<Vec<u8>>),
     Models(Vec<String>),
     Failed(Option<Box<Project>>, String),
 }
@@ -298,6 +301,18 @@ pub struct TdApp {
     gui_glossary: GlossaryUi,
     scroll_to_selected: bool,
     mark: Option<egui::TextureHandle>,
+    // block editing, review, versions, prepress
+    zoom: f32,
+    undo: Vec<Document>,
+    redo: Vec<Document>,
+    show_blocks: bool,
+    show_versions: bool,
+    show_preflight: bool,
+    blocks_ask_only: bool,
+    preflight: Option<(PathBuf, Result<core::pdf::prepress::Preflight, String>)>,
+    concordance_q: String,
+    concordance: Vec<(String, String, String)>,
+    translated_pages: usize,
 }
 
 impl TdApp {
@@ -356,6 +371,17 @@ impl TdApp {
                 term_verified: true,
             },
             scroll_to_selected: false,
+            zoom: 1.0,
+            undo: vec![],
+            redo: vec![],
+            show_blocks: false,
+            show_versions: false,
+            show_preflight: false,
+            blocks_ask_only: false,
+            preflight: None,
+            concordance_q: String::new(),
+            concordance: vec![],
+            translated_pages: 0,
             mark: image::load_from_memory(include_bytes!("../../assets/mark.png")).ok().map(|i| {
                 let i = i.to_rgba8();
                 let size = [i.width() as usize, i.height() as usize];
@@ -520,6 +546,9 @@ impl TdApp {
                     self.page = 0;
                     self.part_filter = None;
                     self.qa_report = None;
+                    self.undo.clear();
+                    self.redo.clear();
+                    self.preflight = None;
                     ctx.send_viewport_cmd(egui::ViewportCommand::Title(format!("td.cat — {}", p.doc.src)));
                     self.project = Some(*p);
                     self.rebuild_rows();
@@ -534,10 +563,26 @@ impl TdApp {
                     self.sync_editor();
                     self.logln(msg);
                 }
+                Msg::Exported(p, files, bytes) => {
+                    self.busy = None;
+                    self.project = Some(*p);
+                    if let (Some(b), Some(e)) = (bytes, &self.engine) {
+                        self.translated_pages = e.page_count(&b).unwrap_or(0);
+                        self.translated_pdf = Some(b);
+                        self.translated_version += 1;
+                        self.preview_mode = PreviewMode::Translated;
+                    }
+                    if let Some(f) = files.first() {
+                        self.last_output = Some(f.clone());
+                    }
+                    let m = files.iter().map(|f| f.display().to_string()).collect::<Vec<_>>().join(", ");
+                    self.logln(format!("{}: {m}", self.tr("built")));
+                }
                 Msg::Built(p, path, layout, bytes) => {
                     self.busy = None;
                     self.project = Some(*p);
                     if let Some(b) = bytes {
+                        self.translated_pages = self.engine.as_ref().and_then(|e| e.page_count(&b).ok()).unwrap_or(0);
                         self.translated_pdf = Some(b);
                         self.translated_version += 1;
                         self.preview_mode = PreviewMode::Translated;
@@ -740,11 +785,14 @@ impl TdApp {
                 self.commit_editor_into(None);
                 self.start_build();
             }
+            self.mode_toggle(ui);
+            ui.add_enabled_ui(has && !busy, |ui| self.output_menu(ui));
             ui.add_enabled_ui(has && !busy, |ui| {
                 ui.menu_button(format!("{} ▾", self.tr("exchange")), |ui| {
                     for (fmt, label, ext) in [
                         ("xliff2", "XLIFF 2.0 · memoQ, Phrase, OmegaT", "xlf"),
                         ("sdlxliff", "SDLXLIFF · Trados Studio", "sdlxliff"),
+                        ("xliff12", "XLIFF 1.2 · memoQ (MQXLIFF), Wordfast", "xlf"),
                         ("bilingual-docx", "Bilingual DOCX", "docx"),
                         ("ir-xml", "IR XML", "xml"),
                         ("ir-json", "IR JSON", "json"),
@@ -765,10 +813,25 @@ impl TdApp {
             if ui.button(self.tr("glossaries")).clicked() {
                 self.show_glossaries = true;
             }
-            if ui.button(self.tr("settings")).clicked() {
-                self.show_settings = true;
-            }
             ui.menu_button("⋯", |ui| {
+                if ui.button(self.tr("settings")).clicked() {
+                    self.show_settings = true;
+                    ui.close();
+                }
+                ui.separator();
+                if ui.add_enabled(has, egui::Button::new(self.tr("blocks"))).clicked() {
+                    self.show_blocks = true;
+                    ui.close();
+                }
+                if ui.add_enabled(has, egui::Button::new(self.tr("versions"))).clicked() {
+                    self.show_versions = true;
+                    ui.close();
+                }
+                if ui.add_enabled(has, egui::Button::new(self.tr("preflight"))).clicked() {
+                    self.show_preflight = true;
+                    ui.close();
+                }
+                ui.separator();
                 if ui.button(self.tr("history")).clicked() {
                     self.show_history = true;
                     ui.close();
@@ -951,6 +1014,7 @@ impl TdApp {
     }
 
     fn set_block_translate(&mut self, pi: usize, bi: usize, tv: Translate) {
+        self.push_undo();
         if let Some(p) = self.project.as_mut() {
             let b = &mut p.doc.parts[pi].blocks[bi];
             b.translate = tv;
@@ -1101,6 +1165,7 @@ impl TdApp {
                 if let Some(x) = insert {
                     self.editor = seg::to_display(&x);
                 }
+                self.concordance_ui(ui);
             }
             RightTab::Terms => {
                 if self.term_hits.is_empty() {
@@ -1146,8 +1211,16 @@ impl TdApp {
 
     fn preview(&mut self, ui: &mut egui::Ui) {
         let Some(p) = &self.project else { return };
-        let n_pages = p.doc.parts.iter().filter(|p| p.kind == PartKind::Page).count();
+        let src_pages = p.doc.parts.iter().filter(|p| p.kind == PartKind::Page).count();
+        let reflowed = p.doc.mode == Mode::A && self.translated_pdf.is_some() && self.preview_mode == PreviewMode::Translated;
+        let n_pages = if reflowed { self.translated_pages.max(1) } else { src_pages };
+        if self.page >= n_pages {
+            self.page = n_pages.saturating_sub(1);
+        }
         let Some(engine) = self.engine.clone() else { return };
+        let (can_undo, can_redo) = (!self.undo.is_empty(), !self.redo.is_empty());
+        let mut do_undo = false;
+        let mut do_redo = false;
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 0.0;
             if tab(ui, self.preview_mode == PreviewMode::Original, t(self.lang, "original")) {
@@ -1165,8 +1238,21 @@ impl TdApp {
                 if ui.small_button("‹").clicked() && self.page > 0 {
                     self.page -= 1;
                 }
+                ui.separator();
+                ui.add(egui::Slider::new(&mut self.zoom, 0.5..=3.0).show_value(false).trailing_fill(true)).on_hover_text(t(self.lang, "zoom"));
+                ui.label(RichText::new(format!("{:.0} %", self.zoom * 100.0)).small().color(MUTED));
+                ui.separator();
+                do_redo = ui.add_enabled(can_redo, egui::Button::new("↷").small()).on_hover_text(format!("{} (Ctrl+Y)", t(self.lang, "redo"))).clicked();
+                do_undo = ui.add_enabled(can_undo, egui::Button::new("↶").small()).on_hover_text(format!("{} (Ctrl+Z)", t(self.lang, "undo"))).clicked();
             });
         });
+        if do_undo {
+            self.undo();
+        }
+        if do_redo {
+            self.redo();
+        }
+        let Some(p) = &self.project else { return };
         let mode = if self.translated_pdf.is_none() { PreviewMode::Original } else { self.preview_mode };
         let key = (self.page, mode, if mode == PreviewMode::Translated { self.translated_version } else { 0 });
         if self.preview_tex.as_ref().map(|(k, _, _)| *k) != Some(key) {
@@ -1185,13 +1271,20 @@ impl TdApp {
             }
         }
         let Some((_, tex, size)) = &self.preview_tex else { return };
-        let Some(part) = p.doc.parts.get(self.page) else { return };
+        // Mode A output has its own pages: no source block frames on it.
+        let empty = Part { name: String::new(), kind: PartKind::Page, width: None, height: None, unit: String::new(), blocks: vec![], graphics: vec![] };
+        let page_part = p.doc.parts.iter().filter(|x| x.kind == PartKind::Page).nth(self.page);
+        let part_index = p.doc.parts.iter().position(|x| Some(x.name.as_str()) == page_part.map(|pp| pp.name.as_str())).unwrap_or(self.page);
+        let part = if reflowed { &empty } else { page_part.unwrap_or(&empty) };
+        let editable = !reflowed;
         let (pw, ph) = (part.width.unwrap_or(595.0), part.height.unwrap_or(842.0));
         let sel = self.selected_row();
         let mut clicked_block: Option<usize> = None;
+        let mut geometry: Option<(usize, f32, f32, bool, bool)> = None; // (block, dx, dy, resize, started)
+        let zoom = self.zoom;
         egui::ScrollArea::both().id_salt("preview").show(ui, |ui| {
             let avail = ui.available_width().max(200.0);
-            let w = avail.min(size[0] as f32);
+            let w = avail.min(size[0] as f32) * zoom;
             let h = w * size[1] as f32 / size[0] as f32;
             let resp = ui.add(egui::Image::from_texture(egui::load::SizedTexture::new(tex.id(), Vec2::new(w, h))).sense(Sense::click()));
             let rect = resp.rect;
@@ -1220,6 +1313,26 @@ impl TdApp {
                 };
                 if is_sel {
                     painter.rect_stroke(r, R0, Stroke::new(2.0, INK), StrokeKind::Outside);
+                    if editable && b.translate == Translate::Yes {
+                        // drag the frame to move, the corner square to resize
+                        let body = ui.interact(r, ui.scope_id().with(("blk", bi)), Sense::drag());
+                        let handle = egui::Rect::from_center_size(r.right_bottom(), Vec2::splat(9.0));
+                        painter.rect_filled(handle, R0, INK);
+                        let hr = ui.interact(handle.expand(2.0), ui.scope_id().with(("hdl", bi)), Sense::drag());
+                        if hr.dragged() || hr.drag_started() {
+                            let d = hr.drag_delta();
+                            geometry = Some((bi, d.x / sx, d.y / sy, true, hr.drag_started()));
+                        } else if body.dragged() || body.drag_started() {
+                            let d = body.drag_delta();
+                            geometry = Some((bi, d.x / sx, d.y / sy, false, body.drag_started()));
+                        }
+                        if body.hovered() {
+                            ui.ctx().set_cursor_icon(egui::CursorIcon::Move);
+                        }
+                        if hr.hovered() {
+                            ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeNwSe);
+                        }
+                    }
                 } else {
                     painter.rect_stroke(r, R0, Stroke::new(1.0, col.gamma_multiply(0.55)), StrokeKind::Outside);
                 }
@@ -1235,9 +1348,14 @@ impl TdApp {
                 }
             }
         });
+        if let Some((bi, dx, dy, resize, started)) = geometry {
+            if started {
+                self.push_undo();
+            }
+            self.edit_block_geometry(part_index, bi, dx, dy, resize);
+        }
         if let Some(bi) = clicked_block {
-            let pi = self.page;
-            self.select_block(pi, bi);
+            self.select_block(part_index, bi);
         }
     }
 
@@ -1422,6 +1540,19 @@ impl TdApp {
         if self.project.is_none() || self.busy.is_some() {
             return;
         }
+        // Block-level undo/redo when no text field has focus (text fields keep their own undo).
+        if !ctx.egui_wants_keyboard_input() {
+            let (z, y) = ctx.input_mut(|i| {
+                let c = egui::Modifiers::COMMAND;
+                (i.consume_key(c, egui::Key::Z), i.consume_key(c, egui::Key::Y) || i.consume_key(c | egui::Modifiers::SHIFT, egui::Key::Z))
+            });
+            if z {
+                self.undo();
+            }
+            if y {
+                self.redo();
+            }
+        }
         let (enter, up, down, r, s, ins, n1, n2, n3) = ctx.input_mut(|i| {
             let c = egui::Modifiers::COMMAND;
             (
@@ -1580,6 +1711,13 @@ impl TdApp {
                 ui.end_row();
                 ui.label("");
                 ui.checkbox(&mut s.translate_ask_blocks, t(lang, "translate_ask"));
+                ui.end_row();
+                ui.label(t(lang, "ocr"));
+                egui::ComboBox::from_id_salt("ocr").selected_text(s.ocr.clone()).show_ui(ui, |ui| {
+                    for b in core::ocr::BACKENDS {
+                        ui.selectable_value(&mut s.ocr, b.to_string(), *b);
+                    }
+                });
                 ui.end_row();
                 ui.label(t(lang, "font_override"));
                 ui.horizontal(|ui| {
@@ -2006,6 +2144,15 @@ impl eframe::App for TdApp {
         }
         if self.show_about {
             self.about_window(&ctx);
+        }
+        if self.show_blocks {
+            self.blocks_window(&ctx);
+        }
+        if self.show_versions {
+            self.versions_window(&ctx);
+        }
+        if self.show_preflight {
+            self.preflight_window(&ctx);
         }
     }
 }

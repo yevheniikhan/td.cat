@@ -113,7 +113,13 @@ pub fn extract(bytes: &[u8]) -> Result<MetaInfo> {
         info.lang = cat.get(b"Lang").ok().and_then(|o| text_of(&doc, o));
     }
     if let Some((_, d)) = doc.trailer.get(b"Info").ok().and_then(|o| dict_of(&doc, o)) {
-        if let Some(t) = d.get(b"Title").ok().and_then(|o| text_of(&doc, o)).filter(|t| t.chars().any(|c| c.is_alphabetic())) {
+        let generic = |t: &str| {
+            let l = t.trim().to_lowercase();
+            ["untitled", "anonymous", "(anonymous)", "unknown", "title", "document"].contains(&l.as_str())
+                || [".pdf", ".doc", ".docx", ".indd", ".ppt", ".pptx"].iter().any(|e| l.ends_with(e))
+                || l.starts_with("microsoft word -")
+        };
+        if let Some(t) = d.get(b"Title").ok().and_then(|o| text_of(&doc, o)).filter(|t| t.chars().any(|c| c.is_alphabetic()) && !generic(t)) {
             info.texts.push(("title".into(), t));
         }
     }

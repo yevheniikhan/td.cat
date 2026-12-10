@@ -19,3 +19,15 @@ First public version.
 - Exchange: XLIFF 2.0 and SDLXLIFF export/import, bilingual DOCX.
 - QA: hard gates (tags, locked blocks, quotes, empty, positions, glyphs) and soft checks; JSON/HTML.
 - Windows GUI (egui/wgpu, Ukrainian/English), CLI and MCP server for Claude Desktop / Claude Code.
+- Mode A rebuild: semantic model of the IR → embedded Typst → PDF with reflow, hyphenation, tables,
+  figures cut from the translated overlay; editable DOCX, fixed DOCX/PPTX, PNG/JPEG and Typst outputs.
+- PDF: inline bold/italic, ruled tables, scoring classifier with reasons, uniform size per style,
+  horizontal scaling, hyphenation, title/bookmarks/annotations, /Lang, signature warning.
+- Scans: Windows OCR, Tesseract, vision-model OCR; background cover; searchable PDF.
+- Prepress: preflight, bleed, CMYK and PDF/X-3 through Ghostscript.
+- CAT: XLIFF 1.2/MQXLIFF, TBX import, DeepL glossary upload and language list, concordance,
+  charts, SmartArt, alt text, RTL paragraph direction.
+- QA: re-parse, locked-block pixel identity, SSIM of graphics. Versioning: Merkle roots, JSON-Patch
+  diffs, branches, rollback.
+- GUI: mode switch, output menu, zoom, drag/resize of blocks, undo/redo, block review, versions,
+  preflight, concordance.

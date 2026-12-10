@@ -47,13 +47,13 @@ pub fn tools() -> Vec<Value> {
             json!({"text": {"type": "string"}, "threshold": {"type": "integer"}}), &["text"]),
         tool("glossary_lookup", "Glossary terms (selected glossaries in settings) that occur in a text.",
             json!({"text": {"type": "string"}}), &["text"]),
-        tool("rebuild", "Assemble the translated file (PDF overlay, DOCX or PPTX) and return its path.",
-            json!({"output": {"type": "string", "description": "optional output path"}}), &[]),
+        tool("rebuild", "Assemble the translated file and return its path. Without `format`: the document's own format (PDF by the project mode, DOCX, PPTX). Formats: pdf-a (rebuild with reflow), pdf-b (overlay), docx (editable), docx-fixed, pptx-fixed, png, jpg, typ, pdf-ocr, pdf-x, pdf-cmyk.",
+            json!({"output": {"type": "string", "description": "optional output path"}, "format": {"type": "string"}}), &[]),
         tool("verify", "Run QA: hard gates (tags, locked blocks, quotes, empty, positions, glyphs) and soft checks. Returns the JSON report.",
             json!({}), &[]),
-        tool("export_cat", "Export for CAT tools: xliff2 | sdlxliff | bilingual-docx | ir-xml | ir-json.",
+        tool("export_cat", "Export for CAT tools: xliff2 | xliff12 | sdlxliff | bilingual-docx | ir-xml | ir-json.",
             json!({"format": {"type": "string"}, "output": {"type": "string"}}), &["format", "output"]),
-        tool("import_cat", "Import translations from XLIFF 2.0 or SDLXLIFF returned by Trados/memoQ.",
+        tool("import_cat", "Import translations from XLIFF 2.0, XLIFF 1.2/MQXLIFF or SDLXLIFF returned by Trados/memoQ.",
             json!({"path": {"type": "string"}}), &["path"]),
         tool("save_project", "Save the current IR as a .tdcat.json project.", json!({"path": {"type": "string"}}), &["path"]),
     ]
@@ -159,6 +159,11 @@ impl Server {
             "rebuild" => {
                 let out = s("output").map(PathBuf::from);
                 let p = self.project.as_ref().ok_or_else(|| anyhow!("no document open"))?;
+                if let Some(fmt) = s("format") {
+                    let out = out.ok_or_else(|| anyhow!("output required with format"))?;
+                    let files = core::export_as(p, &fmt, &out, self.engine.as_ref(), &self.settings, 150.0)?;
+                    return Ok(json!({"outputs": files.iter().map(|f| f.display().to_string()).collect::<Vec<_>>()}));
+                }
                 let r = core::assemble(p, out.as_deref(), self.engine.as_ref(), &self.settings)?;
                 Ok(json!({"output": r.path.display().to_string(), "layout": r.layout}))
             }

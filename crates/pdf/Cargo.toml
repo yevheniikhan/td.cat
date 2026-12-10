@@ -13,6 +13,7 @@ tdcat-segment.workspace = true
 pdfium-render.workspace = true
 lopdf = "0.48"
 hypher = "0.1"
+regex.workspace = true
 ttf-parser.workspace = true
 anyhow.workspace = true
 image.workspace = true

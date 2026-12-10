@@ -370,14 +370,30 @@ pub fn build_model(doc: &Document, engine: Option<&PdfEngine>, figure_source: Op
         (head_sizes.iter().position(|x| *x == s).unwrap_or(0) as u8 + 1).min(4)
     };
 
-    let mut cur_table: Option<(usize, u32)> = None;
+    let mut table_at: std::collections::HashMap<(usize, u32), usize> = Default::default();
     for (pi, part) in doc.parts.iter().enumerate() {
         if matches!(part.kind, PartKind::Header | PartKind::Footer | PartKind::Comments | PartKind::Meta) {
             continue;
         }
         let w = part.width.unwrap_or(pw);
         let h = part.height.unwrap_or(ph);
-        let (figs, rules) = if doc.kind == DocKind::Pdf { figure_regions(part, w, h) } else { (vec![], vec![]) };
+        // Ruled tables are rebuilt as tables: their rules are not figures.
+        let table_boxes: Vec<[f32; 4]> = {
+            let mut m: std::collections::BTreeMap<u32, [f32; 4]> = Default::default();
+            for b in part.blocks.iter().filter(|b| b.cell.is_some()) {
+                if let (Some([t, ..]), Some(bb)) = (b.cell, b.bbox) {
+                    let e = m.entry(t).or_insert(bb);
+                    *e = union(*e, bb);
+                }
+            }
+            m.into_values().map(|r| [r[0] - 14.0, r[1] - 14.0, r[2] + 14.0, r[3] + 14.0]).collect()
+        };
+        let mut part_ng = part.clone();
+        part_ng.graphics.retain(|g| {
+            let (cx, cy) = ((g[0] + g[2]) / 2.0, (g[1] + g[3]) / 2.0);
+            !table_boxes.iter().any(|t| cx >= t[0] && cy >= t[1] && cx <= t[2] && cy <= t[3])
+        });
+        let (figs, rules) = if doc.kind == DocKind::Pdf { figure_regions(&part_ng, w, h) } else { (vec![], vec![]) };
         let mut flows: Vec<Flow> = vec![];
         for (bi, b) in part.blocks.iter().enumerate() {
             if matches!(b.kind, BlockKind::PageHeader | BlockKind::PageFooter | BlockKind::PageNumber) {
@@ -431,12 +447,15 @@ pub fn build_model(doc: &Document, engine: Option<&PdfEngine>, figure_source: Op
                     if let Some([t, r, c]) = b.cell {
                         // Table cells are collected into one table item (consecutive cells of the same table).
                         let (r, c) = (r as usize, c as usize);
-                        let same = matches!(items.last(), Some(Item::Table { .. })) && cur_table == Some((pi, t));
-                        if !same {
-                            items.push(Item::Table { rows: vec![], size });
-                            cur_table = Some((pi, t));
-                        }
-                        if let Some(Item::Table { rows, .. }) = items.last_mut() {
+                        let idx = match table_at.get(&(pi, t)) {
+                            Some(i) => *i,
+                            None => {
+                                items.push(Item::Table { rows: vec![], size });
+                                table_at.insert((pi, t), items.len() - 1);
+                                items.len() - 1
+                            }
+                        };
+                        if let Some(Item::Table { rows, .. }) = items.get_mut(idx) {
                             while rows.len() <= r {
                                 rows.push(vec![]);
                             }

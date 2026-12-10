@@ -237,7 +237,7 @@ impl PdfEngine {
         }
 
         // Group spans → lines → blocks, per page.
-        let mut page_blocks: Vec<Vec<RawBlock>> = pages_spans.iter().map(|(_, _, s, _)| group_blocks(s)).collect();
+        let mut page_blocks: Vec<Vec<RawBlock>> = pages_spans.iter().zip(pages_graphics.iter()).map(|((_, _, s, _), g)| group_with_tables(s, g)).collect();
         classify(&mut page_blocks, &pages_spans);
 
         for (pno, ((w, h, _, scan), blocks)) in pages_spans.iter().zip(page_blocks).enumerate() {
@@ -284,7 +284,7 @@ impl PdfEngine {
                     lines,
                     locator: format!("objs:{}", objs.join(",")),
                     joiner: " ".into(),
-                    cell: None,
+                    cell: rb.cell,
                     level: None,
                 });
             }
@@ -805,6 +805,8 @@ impl RawLine {
 
 #[derive(Clone, Debug)]
 struct RawBlock {
+    /// `[table, row, column]` when the block sits in a ruled table cell.
+    cell: Option<[u32; 3]>,
     lines: Vec<RawLine>,
     kind: BlockKind,
     translate: Translate,
@@ -987,10 +989,122 @@ fn group_blocks(spans: &[Span]) -> Vec<RawBlock> {
         }
         match target {
             Some(i) => blocks[i].lines.push(l),
-            None => blocks.push(RawBlock { lines: vec![l], kind: BlockKind::Paragraph, translate: Translate::Yes, why: None }),
+            None => blocks.push(RawBlock { cell: None, lines: vec![l], kind: BlockKind::Paragraph, translate: Translate::Yes, why: None }),
         }
     }
     // Reading order: top to bottom; blocks starting on the same line go left to right.
+    blocks.sort_by(|a, b| {
+        let (ba, bb) = (a.bbox(), b.bbox());
+        if (ba[1] - bb[1]).abs() < 3.0 {
+            ba[0].partial_cmp(&bb[0]).unwrap()
+        } else {
+            ba[1].partial_cmp(&bb[1]).unwrap()
+        }
+    });
+    blocks
+}
+
+/// A ruled table found from vector lines: row and column boundaries (pt, top-left origin).
+#[derive(Clone, Debug)]
+pub struct RuledTable {
+    pub rows: Vec<f32>,
+    pub cols: Vec<f32>,
+}
+
+impl RuledTable {
+    pub fn bbox(&self) -> [f32; 4] {
+        [self.cols[0], self.rows[0], *self.cols.last().unwrap(), *self.rows.last().unwrap()]
+    }
+    fn cell_at(&self, x: f32, y: f32) -> Option<(u32, u32)> {
+        let r = self.rows.windows(2).position(|w| y >= w[0] && y <= w[1])?;
+        let c = self.cols.windows(2).position(|w| x >= w[0] && x <= w[1])?;
+        Some((r as u32, c as u32))
+    }
+}
+
+fn cluster(mut v: Vec<f32>, tol: f32) -> Vec<f32> {
+    v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    let mut out: Vec<f32> = vec![];
+    for x in v {
+        match out.last_mut() {
+            Some(l) if (x - *l).abs() <= tol => *l = (*l + x) / 2.0,
+            _ => out.push(x),
+        }
+    }
+    out
+}
+
+/// Detect ruled tables: connected sets of thin horizontal and vertical lines forming ≥ 2 rows
+/// and ≥ 2 columns (cell borders drawn as separate rules, the usual output of Word, LaTeX and
+/// report generators).
+pub fn detect_tables(graphics: &[[f32; 4]]) -> Vec<RuledTable> {
+    let hs: Vec<[f32; 4]> = graphics.iter().filter(|g| g[3] - g[1] <= 2.5 && g[2] - g[0] >= 15.0).copied().collect();
+    let vs: Vec<[f32; 4]> = graphics.iter().filter(|g| g[2] - g[0] <= 2.5 && g[3] - g[1] >= 6.0).copied().collect();
+    if hs.len() < 2 || vs.len() < 2 {
+        return vec![];
+    }
+    // union-find over all segments, joined when a horizontal touches a vertical
+    let segs: Vec<[f32; 4]> = hs.iter().chain(vs.iter()).copied().collect();
+    let mut parent: Vec<usize> = (0..segs.len()).collect();
+    fn find(p: &mut [usize], i: usize) -> usize {
+        let mut i = i;
+        while p[i] != i {
+            p[i] = p[p[i]];
+            i = p[i];
+        }
+        i
+    }
+    let tol = 2.0;
+    for (i, h) in hs.iter().enumerate() {
+        for (j, v) in vs.iter().enumerate() {
+            let touch = v[0] >= h[0] - tol && v[2] <= h[2] + tol && h[1] >= v[1] - tol && h[3] <= v[3] + tol;
+            if touch {
+                let (a, b) = (find(&mut parent, i), find(&mut parent, hs.len() + j));
+                parent[a] = b;
+            }
+        }
+    }
+    let mut groups: HashMap<usize, Vec<usize>> = HashMap::new();
+    for i in 0..segs.len() {
+        let r = find(&mut parent, i);
+        groups.entry(r).or_default().push(i);
+    }
+    let mut out = vec![];
+    for (_, idx) in groups {
+        let rows = cluster(idx.iter().filter(|&&i| i < hs.len()).map(|&i| (segs[i][1] + segs[i][3]) / 2.0).collect(), 1.5);
+        let cols = cluster(idx.iter().filter(|&&i| i >= hs.len()).map(|&i| (segs[i][0] + segs[i][2]) / 2.0).collect(), 1.5);
+        if rows.len() >= 2 && cols.len() >= 2 && (rows.len() - 1) * (cols.len() - 1) >= 2 {
+            out.push(RuledTable { rows, cols });
+        }
+    }
+    out.sort_by(|a, b| a.rows[0].partial_cmp(&b.rows[0]).unwrap());
+    out
+}
+
+/// Group spans into blocks; spans inside ruled table cells are grouped per cell and the
+/// blocks carry their `[table, row, column]`.
+fn group_with_tables(spans: &[Span], graphics: &[[f32; 4]]) -> Vec<RawBlock> {
+    let tables = detect_tables(graphics);
+    if tables.is_empty() {
+        return group_blocks(spans);
+    }
+    let mut free = vec![];
+    let mut cells: std::collections::BTreeMap<(u32, u32, u32), Vec<Span>> = Default::default();
+    for s in spans {
+        let (cx, cy) = ((s.x0 + s.x1) / 2.0, (s.y0 + s.y1) / 2.0);
+        match tables.iter().enumerate().find_map(|(ti, t)| t.cell_at(cx, cy).map(|(r, c)| (ti as u32 + 1, r, c))) {
+            Some(k) => cells.entry(k).or_default().push(s.clone()),
+            None => free.push(s.clone()),
+        }
+    }
+    let mut blocks = group_blocks(&free);
+    for ((t, r, c), sp) in cells {
+        for mut b in group_blocks(&sp) {
+            b.cell = Some([t, r, c]);
+            b.kind = BlockKind::TableCell;
+            blocks.push(b);
+        }
+    }
     blocks.sort_by(|a, b| {
         let (ba, bb) = (a.bbox(), b.bbox());
         if (ba[1] - bb[1]).abs() < 3.0 {
@@ -1028,58 +1142,124 @@ fn looks_like_code(t: &str) -> Option<&'static str> {
     None
 }
 
+/// Patterns that are never prose: IBAN, ЄДРПОУ/РНОКПП codes, standards, page numbering,
+/// e-mail, URLs, coordinates, dates and times.
+static NON_PROSE: std::sync::LazyLock<Vec<(regex::Regex, &'static str)>> = std::sync::LazyLock::new(|| {
+    [
+        (r"^[A-Z]{2}\d{2}(?:\s?[A-Z0-9]{4}){3,8}\s?[A-Z0-9]{0,4}$", "IBAN"),
+        (r"(?i)^(?:код\s+)?(?:єдрпоу|edrpou)[:\s]*\d{8}$|^\d{8}$|^\d{10}$", "ЄДРПОУ/РНОКПП code"),
+        (r"(?i)^(?:page|стор\.?|сторінка|с\.)\s*\d+(?:\s*(?:of|з|із)\s*\d+)?$|^\d+\s*/\s*\d+$|^[-–—]\s*\d+\s*[-–—]$", "page number"),
+        (r"^(?:ДСТУ|ISO|EN|IEC|ГОСТ|DIN|BS)\s?[A-Z]*\s?[\d:.\-–]+(?:\s?:\s?\d{4})?$", "standard reference"),
+        (r"^[\w.+-]+@[\w-]+\.[\w.]+$", "e-mail"),
+        (r"(?i)^(?:https?://|www\.)\S+$", "URL"),
+        (r"^-?\d{1,3}[.,]\d+°?\s*[NSEWПнсзд]?,?\s*-?\d{1,3}[.,]\d+°?\s*[NSEWПнсзд]?$", "coordinates"),
+        (r"^\d{1,2}[./]\d{1,2}[./]\d{2,4}$|^\d{4}-\d{2}-\d{2}$|^\d{1,2}:\d{2}(?::\d{2})?$", "date/time"),
+    ]
+    .into_iter()
+    .map(|(r, w)| (regex::Regex::new(r).unwrap(), w))
+    .collect()
+});
+
+/// Classifier (concept, layer 7): every block gets a translate-probability score from
+/// weighted features; ≥ 0.7 → translate, < 0.35 → keep, in between → ask the user.
+/// The reasons and the score go into `why` and are shown in the block review screen.
 fn classify(pages: &mut [Vec<RawBlock>], meta: &[(f32, f32, Vec<Span>, bool)]) {
-    // Repeated header/footer text across pages (digits normalised).
+    // Repeated header/footer text across pages (digits normalised), in the 7 % bands.
     let norm = |t: &str| t.chars().map(|c| if c.is_ascii_digit() { '#' } else { c }).collect::<String>().to_lowercase();
+    let band = 0.07;
     let mut freq: HashMap<String, usize> = HashMap::new();
     for (pi, blocks) in pages.iter().enumerate() {
         let h = meta[pi].1;
         for b in blocks {
             let bb = b.bbox();
-            if bb[3] < 0.08 * h || bb[1] > 0.92 * h {
+            if bb[3] < (band + 0.03) * h || bb[1] > (1.0 - band - 0.03) * h {
                 *freq.entry(norm(&b.text())).or_default() += 1;
             }
         }
     }
     let n_pages = pages.len();
+    // Body size: most frequent size by characters.
+    let mut by_size: HashMap<i32, usize> = HashMap::new();
+    for s in meta.iter().flat_map(|m| m.2.iter()) {
+        *by_size.entry((s.size * 2.0).round() as i32).or_default() += s.text.chars().count();
+    }
+    let body = by_size.into_iter().max_by_key(|(_, n)| *n).map(|(s, _)| s as f32 / 2.0).unwrap_or(10.0);
     for (pi, blocks) in pages.iter_mut().enumerate() {
         let h = meta[pi].1;
         for b in blocks.iter_mut() {
             let t = b.text();
+            let trimmed = t.trim();
             let bb = b.bbox();
-            let top = bb[3] < 0.08 * h;
-            let bottom = bb[1] > 0.92 * h;
-            if b.lines.iter().flat_map(|l| l.spans.iter()).any(|s| s.rotated) {
-                b.translate = Translate::No;
-                b.kind = BlockKind::Other;
-                b.why = Some("rotated (watermark?)".into());
-                continue;
-            }
-            if let Some(why) = looks_like_code(&t) {
-                b.translate = Translate::No;
-                b.why = Some(why.into());
-                if (top || bottom) && why == "number" {
-                    b.kind = BlockKind::PageNumber;
-                }
-                continue;
-            }
-            if (top || bottom) && n_pages > 1 && freq.get(&norm(&t)).copied().unwrap_or(0) * 2 >= n_pages {
-                b.kind = if top { BlockKind::PageHeader } else { BlockKind::PageFooter };
-                b.translate = Translate::Ask;
-                b.why = Some("repeats on most pages".into());
-                continue;
-            }
-            let font = b.dominant().font.to_lowercase();
-            if ["cmmi", "cmsy", "cmex", "math", "symbol"].iter().any(|m| font.contains(m)) {
-                b.kind = BlockKind::Formula;
-                b.translate = Translate::No;
-                b.why = Some(format!("math font {font}"));
-                continue;
-            }
+            let top = bb[3] < (band + 0.03) * h;
+            let bottom = bb[1] > (1.0 - band - 0.03) * h;
             let dom = b.dominant();
-            if b.lines.len() <= 2 && dom.bold && t.len() < 120 {
-                b.kind = BlockKind::Heading;
+            let mut score: f32 = 0.8;
+            let mut why: Vec<String> = vec![];
+            let mut kind = b.kind;
+            let mut add = |d: f32, w: &str, why: &mut Vec<String>| {
+                score += d;
+                why.push(w.to_string());
+            };
+            if b.lines.iter().flat_map(|l| l.spans.iter()).any(|s| s.rotated) {
+                add(-0.6, "rotated (watermark/margin note?)", &mut why);
+                kind = BlockKind::Other;
             }
+            if let Some(w) = looks_like_code(trimmed) {
+                add(-0.7, w, &mut why);
+                if (top || bottom) && w == "number" {
+                    kind = BlockKind::PageNumber;
+                }
+            } else if let Some((_, w)) = NON_PROSE.iter().find(|(r, _)| r.is_match(trimmed)) {
+                add(-0.7, w, &mut why);
+                if *w == "page number" {
+                    kind = BlockKind::PageNumber;
+                }
+            }
+            if (top || bottom) && n_pages > 1 {
+                let f = freq.get(&norm(&t)).copied().unwrap_or(0) as f32 / n_pages as f32;
+                if f >= 0.6 {
+                    add(-0.3, "repeats on most pages", &mut why);
+                    if kind != BlockKind::PageNumber {
+                        kind = if top { BlockKind::PageHeader } else { BlockKind::PageFooter };
+                    }
+                } else {
+                    add(-0.05, "page margin band", &mut why);
+                }
+            }
+            let font = dom.font.to_lowercase();
+            if ["cmmi", "cmsy", "cmex", "math", "symbol", "mtsy", "stix"].iter().any(|m| font.contains(m)) {
+                add(-0.6, &format!("math font {font}"), &mut why);
+                kind = BlockKind::Formula;
+            }
+            if font.contains("mono") || font.contains("courier") || font.contains("consol") {
+                add(-0.25, "monospaced (code?)", &mut why);
+                kind = BlockKind::Code;
+            }
+            let chars = trimmed.chars().filter(|c| !c.is_whitespace()).count().max(1);
+            let letters = trimmed.chars().filter(|c| c.is_alphabetic()).count();
+            if letters > 0 && (letters as f32) < 0.4 * chars as f32 {
+                add(-0.3, "mostly digits/symbols", &mut why);
+            }
+            if dom.size < 5.0 {
+                add(-0.2, "tiny text", &mut why);
+            }
+            let words = trimmed.split_whitespace().filter(|w| w.chars().any(|c| c.is_alphabetic())).count();
+            if words >= 6 {
+                score += 0.15;
+            }
+            if kind == BlockKind::Paragraph && b.lines.len() <= 3 && trimmed.chars().count() < 140 && (dom.bold || dom.size >= body * 1.2) && letters > 0 {
+                kind = BlockKind::Heading;
+            }
+            let score = score.clamp(0.0, 1.0);
+            b.kind = kind;
+            b.translate = if score >= 0.7 {
+                Translate::Yes
+            } else if score < 0.35 {
+                Translate::No
+            } else {
+                Translate::Ask
+            };
+            b.why = if why.is_empty() { None } else { Some(format!("{} · score {score:.2}", why.join("; "))) };
         }
     }
 }

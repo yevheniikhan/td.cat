@@ -1,0 +1,42 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+  PDFIUM_RELEASE: chromium%2F8179
+
+jobs:
+  test:
+    name: test (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: System libraries (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libxkbcommon-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libssl-dev fonts-dejavu-core fonts-liberation2
+      - name: PDFium
+        shell: bash
+        run: |
+          if [ "$RUNNER_OS" = "Windows" ]; then asset=pdfium-win-x64.tgz; lib=bin; else asset=pdfium-linux-x64.tgz; lib=lib; fi
+          mkdir -p pdfium && curl -sSL "https://github.com/bblanchon/pdfium-binaries/releases/download/${PDFIUM_RELEASE}/${asset}" | tar xz -C pdfium
+          echo "TDCAT_PDFIUM_DIR=$GITHUB_WORKSPACE/pdfium/$lib" >> "$GITHUB_ENV"
+      - name: Format
+        if: runner.os == 'Linux'
+        run: cargo fmt --all -- --check
+      - name: Build
+        run: cargo build --workspace --all-targets
+      - name: Test
+        run: cargo test --workspace

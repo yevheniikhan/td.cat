@@ -1,0 +1,1930 @@
+//! Graphical interface (egui/eframe, wgpu): command bar, pages and blocks on the left,
+//! page preview with block highlight in the centre, CAT segment grid and editor at the
+//! bottom, inspector / TM matches / terms on the right.
+
+use crate::i18n::{t, Lang};
+use eframe::egui::{self, Color32, CornerRadius, RichText, Sense, Stroke, StrokeKind, Vec2};
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::Arc;
+use tdcat_core::{self as core, pdf::PdfEngine, qa, store::Store, Project, Settings, TranslateOptions};
+use tdcat_ir::*;
+use tdcat_providers::ProviderConfig;
+use tdcat_segment as seg;
+
+const GREEN: Color32 = Color32::from_rgb(22, 101, 52);
+const GREEN_LIGHT: Color32 = Color32::from_rgb(222, 240, 228);
+const AMBER: Color32 = Color32::from_rgb(214, 158, 0);
+const RED: Color32 = Color32::from_rgb(185, 45, 40);
+const GREY: Color32 = Color32::from_rgb(120, 128, 124);
+
+pub fn run() {
+    let icon = image::load_from_memory(include_bytes!("../../assets/icon.png")).ok().map(|i| {
+        let i = i.to_rgba8();
+        let (w, h) = i.dimensions();
+        egui::IconData { rgba: i.into_raw(), width: w, height: h }
+    });
+    let mut viewport =
+        egui::ViewportBuilder::default().with_title("td.cat").with_inner_size([1440.0, 900.0]).with_min_inner_size([980.0, 620.0]).with_drag_and_drop(true);
+    if let Some(i) = icon {
+        viewport = viewport.with_icon(Arc::new(i));
+    }
+    let opts = eframe::NativeOptions { viewport, ..Default::default() };
+    if let Err(e) = eframe::run_native("td.cat", opts, Box::new(|cc| Ok(Box::new(TdApp::new(cc))))) {
+        eprintln!("GUI error: {e}");
+        #[cfg(windows)]
+        {
+            let _ = rfd::MessageDialog::new().set_title("td.cat").set_description(format!("GUI error: {e}")).show();
+        }
+    }
+}
+
+fn setup_style(ctx: &egui::Context) {
+    let mut fonts = egui::FontDefinitions::default();
+    let candidates = [
+        "C:\\Windows\\Fonts\\segoeui.ttf",
+        "/usr/share/fonts/opentype/inter/Inter-Regular.otf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        "/System/Library/Fonts/Supplemental/Arial.ttf",
+    ];
+    if let Some(bytes) = candidates.iter().find_map(|p| std::fs::read(p).ok()) {
+        fonts.font_data.insert("ui".into(), Arc::new(egui::FontData::from_owned(bytes)));
+        fonts.families.entry(egui::FontFamily::Proportional).or_default().insert(0, "ui".into());
+    }
+    if let Some(bytes) = ["C:\\Windows\\Fonts\\consola.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf"].iter().find_map(|p| std::fs::read(p).ok()) {
+        fonts.font_data.insert("mono".into(), Arc::new(egui::FontData::from_owned(bytes)));
+        fonts.families.entry(egui::FontFamily::Monospace).or_default().insert(0, "mono".into());
+    }
+    ctx.set_fonts(fonts);
+    let mut v = egui::Visuals::light();
+    v.selection.bg_fill = Color32::from_rgb(198, 228, 207);
+    v.selection.stroke = Stroke::new(1.0, GREEN);
+    v.hyperlink_color = GREEN;
+    v.panel_fill = Color32::from_rgb(247, 249, 248);
+    v.window_fill = Color32::from_rgb(252, 253, 252);
+    v.extreme_bg_color = Color32::WHITE;
+    v.widgets.hovered.bg_stroke = Stroke::new(1.0, GREEN);
+    v.widgets.active.bg_fill = GREEN_LIGHT;
+    ctx.set_theme(egui::ThemePreference::Light);
+    ctx.set_visuals_of(egui::Theme::Light, v);
+    ctx.style_mut_of(egui::Theme::Light, |s| {
+        s.spacing.item_spacing = Vec2::new(8.0, 5.0);
+        s.spacing.button_padding = Vec2::new(9.0, 4.0);
+    });
+}
+
+/// Messages from background jobs.
+enum Msg {
+    Progress(usize, usize),
+    Log(String),
+    Opened(Box<Project>, String),
+    Translated(Box<Project>, String),
+    Built(Box<Project>, PathBuf, Vec<qa::LayoutInfo>, Option<Vec<u8>>),
+    Models(Vec<String>),
+    Failed(Option<Box<Project>>, String),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RightTab {
+    Inspector,
+    Tm,
+    Terms,
+    History,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PreviewMode {
+    Original,
+    Translated,
+}
+
+/// Flattened reference to a segment: (part, block, segment).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Row {
+    p: usize,
+    b: usize,
+    s: usize,
+}
+
+struct GlossaryUi {
+    selected: Option<i64>,
+    new_name: String,
+    new_cat: String,
+    new_kind: String,
+    term_src: String,
+    term_tgt: String,
+    term_url: String,
+    term_verified: bool,
+}
+
+pub struct TdApp {
+    lang: Lang,
+    settings: Settings,
+    store: Option<Store>,
+    engine: Option<Arc<PdfEngine>>,
+    project: Option<Project>,
+    rows: Vec<Row>,
+    selected: Option<usize>,
+    editor: String,
+    editor_for: Option<String>,
+    tm_matches: Vec<core::store::TmMatch>,
+    term_hits: Vec<(String, String)>,
+    glossary_cache: Vec<(String, String)>,
+    // filters
+    filter_text: String,
+    only_untranslated: bool,
+    show_locked: bool,
+    part_filter: Option<usize>,
+    // preview
+    page: usize,
+    preview_mode: PreviewMode,
+    preview_tex: Option<((usize, PreviewMode, u64), egui::TextureHandle, [usize; 2])>,
+    translated_pdf: Option<Vec<u8>>,
+    translated_version: u64,
+    // jobs
+    tx: Sender<Msg>,
+    rx: Receiver<Msg>,
+    busy: Option<String>,
+    progress: (usize, usize),
+    status: String,
+    log: Vec<String>,
+    // windows
+    show_settings: bool,
+    show_glossaries: bool,
+    show_qa: bool,
+    show_history: bool,
+    show_about: bool,
+    right_tab: RightTab,
+    qa_report: Option<qa::Report>,
+    last_output: Option<PathBuf>,
+    models: Vec<String>,
+    gui_glossary: GlossaryUi,
+    scroll_to_selected: bool,
+}
+
+impl TdApp {
+    fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        setup_style(&cc.egui_ctx);
+        let settings = Settings::load();
+        let (tx, rx) = channel();
+        let store = Store::open(&Store::default_path()).ok();
+        let engine = PdfEngine::load(if settings.pdfium_dir.is_empty() { None } else { Some(Path::new(&settings.pdfium_dir)) }).ok().map(Arc::new);
+        let lang = Lang::from_code(&settings.ui_lang);
+        let mut app = TdApp {
+            lang,
+            settings,
+            store,
+            engine,
+            project: None,
+            rows: vec![],
+            selected: None,
+            editor: String::new(),
+            editor_for: None,
+            tm_matches: vec![],
+            term_hits: vec![],
+            glossary_cache: vec![],
+            filter_text: String::new(),
+            only_untranslated: false,
+            show_locked: false,
+            part_filter: None,
+            page: 0,
+            preview_mode: PreviewMode::Original,
+            preview_tex: None,
+            translated_pdf: None,
+            translated_version: 0,
+            tx,
+            rx,
+            busy: None,
+            progress: (0, 0),
+            status: String::new(),
+            log: vec![],
+            show_settings: false,
+            show_glossaries: false,
+            show_qa: false,
+            show_history: false,
+            show_about: false,
+            right_tab: RightTab::Inspector,
+            qa_report: None,
+            last_output: None,
+            models: vec![],
+            gui_glossary: GlossaryUi {
+                selected: None,
+                new_name: String::new(),
+                new_cat: String::new(),
+                new_kind: "base".into(),
+                term_src: String::new(),
+                term_tgt: String::new(),
+                term_url: String::new(),
+                term_verified: true,
+            },
+            scroll_to_selected: false,
+        };
+        if app.engine.is_none() {
+            app.status = t(lang, "pdfium_missing").into();
+        }
+        app.reload_glossary_cache();
+        // File passed on the command line ("Open with td.cat").
+        if let Some(arg) = std::env::args().skip(1).find(|a| !a.starts_with('-') && Path::new(a).exists()) {
+            app.open_path(PathBuf::from(arg));
+        }
+        app
+    }
+
+    fn tr(&self, k: &str) -> &'static str {
+        t(self.lang, k)
+    }
+
+    fn logln(&mut self, s: impl Into<String>) {
+        let s = s.into();
+        self.status = s.clone();
+        self.log.push(s);
+        if self.log.len() > 500 {
+            self.log.remove(0);
+        }
+    }
+
+    fn reload_glossary_cache(&mut self) {
+        if let Some(st) = &self.store {
+            if let Ok((terms, _)) = core::glossary_terms(st, &self.settings) {
+                self.glossary_cache = terms;
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------ jobs
+
+    fn open_dialog(&mut self) {
+        if let Some(p) = rfd::FileDialog::new().add_filter("PDF, DOCX, PPTX, td.cat", &["pdf", "docx", "pptx", "json"]).pick_file() {
+            self.open_path(p);
+        }
+    }
+
+    fn open_path(&mut self, path: PathBuf) {
+        if self.busy.is_some() {
+            return;
+        }
+        let tx = self.tx.clone();
+        let settings = self.settings.clone();
+        let engine = self.engine.clone();
+        self.busy = Some(format!("{} {}", self.tr("open"), path.display()));
+        std::thread::spawn(move || {
+            let res = (|| -> anyhow::Result<(Project, String)> {
+                let store = Store::open(&Store::default_path())?;
+                let mut p = Project::open(&path, engine.as_deref(), &settings)?;
+                let reused = core::incremental_reuse(&mut p, &store)?;
+                let (tm, fuzzy) = core::apply_tm(&mut p, &store, &settings)?;
+                p.commit(&store, "open (gui)")?;
+                let st = p.doc.stats();
+                Ok((p, format!("{}: {} segm., {} words · reused {reused} · TM {tm} · fuzzy {fuzzy}", path.display(), st.translatable, st.words)))
+            })();
+            let _ = match res {
+                Ok((p, m)) => tx.send(Msg::Opened(Box::new(p), m)),
+                Err(e) => tx.send(Msg::Failed(None, format!("{e:#}"))),
+            };
+        });
+    }
+
+    fn start_translate(&mut self, only_ids: Vec<String>) {
+        let Some(p) = self.project.take() else { return };
+        self.commit_editor_into(None);
+        let tx = self.tx.clone();
+        let settings = self.settings.clone();
+        let terms = self.glossary_cache.clone();
+        self.busy = Some(format!("{} · {}", self.tr("translate"), settings.provider.kind));
+        std::thread::spawn(move || {
+            let mut p = p;
+            let res = (|| -> anyhow::Result<String> {
+                let store = Store::open(&Store::default_path())?;
+                let prov = tdcat_providers::build(&settings.provider)?;
+                let txp = tx.clone();
+                let mut cb = move |d: usize, n: usize| {
+                    let _ = txp.send(Msg::Progress(d, n));
+                };
+                let mut opts = TranslateOptions {
+                    glossary: terms,
+                    do_not_translate: core::dnt_terms(&store, &settings),
+                    protect_numbers: settings.protect_numbers,
+                    only_empty: only_ids.is_empty(),
+                    only_ids,
+                    progress: Some(&mut cb),
+                    chunk: settings.provider.batch.max(1),
+                };
+                let st = core::translate(&mut p, prov.as_ref(), &mut opts)?;
+                p.commit(&store, &format!("translate with {}", prov.name()))?;
+                store.log_event(
+                    "user:gui",
+                    "document",
+                    &p.doc.sha256,
+                    "translate",
+                    &serde_json::json!({"provider": prov.name(), "sent": st.sent, "ok": st.ok}),
+                )?;
+                Ok(format!("{}: {} sent · {} ok · {} repaired · {} tag issues", prov.name(), st.sent, st.ok, st.repaired, st.tag_problems))
+            })();
+            let _ = match res {
+                Ok(m) => tx.send(Msg::Translated(Box::new(p), m)),
+                Err(e) => tx.send(Msg::Failed(Some(Box::new(p)), format!("{e:#}"))),
+            };
+        });
+    }
+
+    fn start_build(&mut self) {
+        let Some(p) = self.project.take() else { return };
+        let tx = self.tx.clone();
+        let settings = self.settings.clone();
+        let engine = self.engine.clone();
+        self.busy = Some(self.tr("build").into());
+        std::thread::spawn(move || {
+            let mut p = p;
+            let res = (|| -> anyhow::Result<(PathBuf, Vec<qa::LayoutInfo>, Option<Vec<u8>>)> {
+                let store = Store::open(&Store::default_path())?;
+                let a = core::assemble(&p, None, engine.as_deref(), &settings)?;
+                p.commit(&store, "build")?;
+                store.log_event("user:gui", "document", &p.doc.sha256, "build", &serde_json::json!({"output": a.path}))?;
+                let bytes = if p.doc.kind == DocKind::Pdf { std::fs::read(&a.path).ok() } else { None };
+                Ok((a.path, a.layout, bytes))
+            })();
+            let _ = match res {
+                Ok((path, layout, bytes)) => tx.send(Msg::Built(Box::new(p), path, layout, bytes)),
+                Err(e) => tx.send(Msg::Failed(Some(Box::new(p)), format!("{e:#}"))),
+            };
+        });
+    }
+
+    fn refresh_models(&mut self) {
+        let tx = self.tx.clone();
+        let cfg = self.settings.provider.clone();
+        std::thread::spawn(move || {
+            let _ = match tdcat_providers::list_models(&cfg) {
+                Ok(m) => tx.send(Msg::Models(m)),
+                Err(e) => tx.send(Msg::Log(format!("models: {e:#}"))),
+            };
+        });
+    }
+
+    fn poll_jobs(&mut self, ctx: &egui::Context) {
+        while let Ok(m) = self.rx.try_recv() {
+            match m {
+                Msg::Progress(d, n) => self.progress = (d, n),
+                Msg::Log(s) => self.logln(s),
+                Msg::Models(v) => {
+                    self.logln(format!("{} models", v.len()));
+                    self.models = v;
+                }
+                Msg::Opened(p, msg) => {
+                    self.busy = None;
+                    self.preview_tex = None;
+                    self.translated_pdf = None;
+                    self.page = 0;
+                    self.part_filter = None;
+                    self.qa_report = None;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Title(format!("td.cat — {}", p.doc.src)));
+                    self.project = Some(*p);
+                    self.rebuild_rows();
+                    self.select(0);
+                    self.logln(msg);
+                }
+                Msg::Translated(p, msg) => {
+                    self.busy = None;
+                    self.project = Some(*p);
+                    self.rebuild_rows();
+                    self.editor_for = None;
+                    self.sync_editor();
+                    self.logln(msg);
+                }
+                Msg::Built(p, path, layout, bytes) => {
+                    self.busy = None;
+                    self.project = Some(*p);
+                    if let Some(b) = bytes {
+                        self.translated_pdf = Some(b);
+                        self.translated_version += 1;
+                        self.preview_mode = PreviewMode::Translated;
+                    }
+                    self.run_qa(&layout);
+                    self.logln(format!("{}: {}", self.tr("built"), path.display()));
+                    self.last_output = Some(path);
+                }
+                Msg::Failed(p, e) => {
+                    self.busy = None;
+                    if let Some(p) = p {
+                        self.project = Some(*p);
+                    }
+                    self.logln(format!("⚠ {e}"));
+                }
+            }
+        }
+        if self.busy.is_some() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(120));
+        }
+    }
+
+    fn run_qa(&mut self, layout: &[qa::LayoutInfo]) {
+        if let Some(p) = &self.project {
+            let r = core::run_qa(p, layout, &self.glossary_cache, &self.settings);
+            self.logln(format!("QA {} · {} errors · {} warnings", r.status, r.errors(), r.warnings()));
+            self.qa_report = Some(r);
+            self.show_qa = true;
+        }
+    }
+
+    // ------------------------------------------------------------------ rows & selection
+
+    fn rebuild_rows(&mut self) {
+        let sel_id = self.selected_seg_id();
+        self.rows.clear();
+        let Some(p) = &self.project else { return };
+        let f = self.filter_text.to_lowercase();
+        for (pi, part) in p.doc.parts.iter().enumerate() {
+            if self.part_filter.map_or(false, |x| x != pi) {
+                continue;
+            }
+            for (bi, b) in part.blocks.iter().enumerate() {
+                for (si, s) in b.segments.iter().enumerate() {
+                    let locked = b.translate != Translate::Yes || s.locked;
+                    if locked && !self.show_locked {
+                        continue;
+                    }
+                    if self.only_untranslated && (s.target.is_some() || locked) {
+                        continue;
+                    }
+                    if !f.is_empty() {
+                        let hay = format!("{} {}", seg::plain_text(&s.source), s.target.as_deref().map(seg::plain_text).unwrap_or_default()).to_lowercase();
+                        if !hay.contains(&f) {
+                            continue;
+                        }
+                    }
+                    self.rows.push(Row { p: pi, b: bi, s: si });
+                }
+            }
+        }
+        self.selected = sel_id.and_then(|id| self.rows.iter().position(|r| self.seg_at(*r).map_or(false, |s| s.id == id)));
+    }
+
+    fn seg_at(&self, r: Row) -> Option<&Segment> {
+        self.project.as_ref()?.doc.parts.get(r.p)?.blocks.get(r.b)?.segments.get(r.s)
+    }
+
+    fn block_at(&self, r: Row) -> Option<&Block> {
+        self.project.as_ref()?.doc.parts.get(r.p)?.blocks.get(r.b)
+    }
+
+    fn selected_row(&self) -> Option<Row> {
+        self.selected.and_then(|i| self.rows.get(i).copied())
+    }
+
+    fn selected_seg_id(&self) -> Option<String> {
+        self.selected_row().and_then(|r| self.seg_at(r)).map(|s| s.id.clone())
+    }
+
+    fn select(&mut self, i: usize) {
+        if self.rows.is_empty() {
+            self.selected = None;
+            return;
+        }
+        self.commit_editor_into(None);
+        self.selected = Some(i.min(self.rows.len() - 1));
+        self.scroll_to_selected = true;
+        if let Some(r) = self.selected_row() {
+            if let Some(p) = &self.project {
+                if p.doc.kind == DocKind::Pdf {
+                    self.page = r.p;
+                }
+            }
+        }
+        self.sync_editor();
+    }
+
+    /// Load the selected segment into the editor and refresh TM/terms panels.
+    fn sync_editor(&mut self) {
+        let Some(r) = self.selected_row() else { return };
+        let Some(s) = self.seg_at(r).cloned() else { return };
+        if self.editor_for.as_deref() != Some(s.id.as_str()) {
+            self.editor = s.target.as_deref().map(seg::to_display).unwrap_or_default();
+            self.editor_for = Some(s.id.clone());
+        }
+        self.tm_matches.clear();
+        if let (Some(st), Some(p)) = (&self.store, &self.project) {
+            let (prev, next) = p.doc.context_of(&s.id);
+            self.tm_matches =
+                st.tm_lookup(&s.source, &p.doc.src_lang, &p.doc.tgt_lang, prev.as_deref(), next.as_deref(), self.settings.tm_threshold, 5).unwrap_or_default();
+        }
+        let src = seg::plain_text(&s.source).to_lowercase();
+        self.term_hits = self.glossary_cache.iter().filter(|(a, _)| src.contains(&a.to_lowercase())).cloned().collect();
+    }
+
+    /// Write the editor text back to the IR if it changed. `status` optionally sets a status.
+    fn commit_editor_into(&mut self, status: Option<SegStatus>) {
+        let Some(id) = self.editor_for.clone() else { return };
+        let Some(p) = self.project.as_mut() else { return };
+        let Some(b) = p.doc.block_of_segment(&id) else { return };
+        let empties: Vec<String> = b.tags.iter().filter(|t| t.kind == TagKind::X).map(|t| t.id.clone()).collect();
+        let Some(s) = p.doc.segment_mut(&id) else { return };
+        let new = seg::from_display(&self.editor, &empties);
+        let changed = s.target.as_deref().unwrap_or("") != new;
+        if (changed && !self.editor.trim().is_empty()) || (status.is_some() && !self.editor.trim().is_empty()) {
+            if let Some(st) = &self.store {
+                if changed {
+                    let _ = core::edit_target(p, st, &id, &new, "user:gui");
+                }
+                if let Some(ns) = status {
+                    if let Err(e) = core::set_status(p, st, &id, ns, "user:gui") {
+                        self.status = format!("⚠ {e}");
+                    }
+                }
+            } else if changed {
+                s.target = Some(new);
+                s.status = status.unwrap_or(SegStatus::Translated);
+            }
+        }
+    }
+
+    fn confirm_and_next(&mut self, status: SegStatus) {
+        self.commit_editor_into(Some(status));
+        self.editor_for = None;
+        // next untranslated (or simply next)
+        let start = self.selected.map(|i| i + 1).unwrap_or(0);
+        let next = (start..self.rows.len()).find(|&i| self.seg_at(self.rows[i]).map_or(false, |s| s.target.is_none())).unwrap_or(start);
+        if next < self.rows.len() {
+            self.select(next);
+        } else {
+            self.sync_editor();
+        }
+    }
+
+    // ------------------------------------------------------------------ UI pieces
+
+    fn command_bar(&mut self, ui: &mut egui::Ui) {
+        let busy = self.busy.is_some();
+        let has = self.project.is_some();
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new("td.cat").strong().size(18.0).color(GREEN));
+            ui.separator();
+            if ui.add_enabled(!busy, egui::Button::new(format!("📂 {}", self.tr("open")))).clicked() {
+                self.open_dialog();
+            }
+            if ui.add_enabled(has && !busy, egui::Button::new(format!("💾 {}", self.tr("save")))).clicked() {
+                self.save_project_dialog();
+            }
+            ui.separator();
+            ui.label(self.tr("provider"));
+            let mut kind = self.settings.provider.kind.clone();
+            egui::ComboBox::from_id_salt("prov").selected_text(provider_label(&kind)).width(170.0).show_ui(ui, |ui| {
+                for k in ProviderConfig::kinds() {
+                    ui.selectable_value(&mut kind, k.to_string(), provider_label(k));
+                }
+            });
+            if kind != self.settings.provider.kind {
+                self.settings.provider.kind = kind;
+                self.settings.provider.model.clear();
+                self.models.clear();
+                let _ = self.settings.save();
+            }
+            if ui
+                .add_enabled(has && !busy, egui::Button::new(RichText::new(format!("▶ {}", self.tr("translate"))).strong().color(Color32::WHITE)).fill(GREEN))
+                .clicked()
+            {
+                self.start_translate(vec![]);
+            }
+            if ui.add_enabled(has && !busy, egui::Button::new(format!("🧠 {}", self.tr("pretranslate")))).clicked() {
+                self.pretranslate();
+            }
+            if ui.add_enabled(has && !busy, egui::Button::new(format!("✓ {}", self.tr("qa")))).clicked() {
+                self.commit_editor_into(None);
+                self.run_qa(&[]);
+            }
+            if ui.add_enabled(has && !busy, egui::Button::new(format!("⎙ {}", self.tr("build")))).clicked() {
+                self.commit_editor_into(None);
+                self.start_build();
+            }
+            ui.add_enabled_ui(has && !busy, |ui| {
+                ui.menu_button(format!("⇪ {}", self.tr("export")), |ui| {
+                    for (fmt, label, ext) in [
+                        ("xliff2", "XLIFF 2.0 (memoQ, Phrase, OmegaT…)", "xlf"),
+                        ("sdlxliff", "SDLXLIFF (Trados Studio)", "sdlxliff"),
+                        ("bilingual-docx", "Bilingual DOCX", "docx"),
+                        ("ir-xml", "IR XML", "xml"),
+                        ("ir-json", "IR JSON", "json"),
+                    ] {
+                        if ui.button(label).clicked() {
+                            self.export(fmt, ext);
+                            ui.close();
+                        }
+                    }
+                });
+                if ui.button(format!("⇩ {}", self.tr("import"))).clicked() {
+                    self.import_cat();
+                }
+            });
+            ui.separator();
+            if ui.button(format!("📚 {}", self.tr("glossaries"))).clicked() {
+                self.show_glossaries = true;
+            }
+            if ui.button(format!("⚙ {}", self.tr("settings"))).clicked() {
+                self.show_settings = true;
+            }
+            if ui.button("🕓").on_hover_text(self.tr("history")).clicked() {
+                self.show_history = true;
+            }
+            if ui.button("ℹ").on_hover_text(self.tr("about")).clicked() {
+                self.show_about = true;
+            }
+            ui.separator();
+            let lang = if self.lang == Lang::Uk { "UA" } else { "EN" };
+            if ui.small_button(lang).on_hover_text(self.tr("ui_lang")).clicked() {
+                self.lang = if self.lang == Lang::Uk { Lang::En } else { Lang::Uk };
+                self.settings.ui_lang = self.lang.code().into();
+                let _ = self.settings.save();
+            }
+        });
+    }
+
+    fn pretranslate(&mut self) {
+        self.commit_editor_into(None);
+        let (Some(p), Some(st)) = (self.project.as_mut(), &self.store) else { return };
+        match core::apply_tm(p, st, &self.settings) {
+            Ok((i, f)) => {
+                let m = format!("TM: {i} inserted · {f} fuzzy");
+                self.rebuild_rows();
+                self.editor_for = None;
+                self.sync_editor();
+                self.logln(m);
+            }
+            Err(e) => self.logln(format!("⚠ {e:#}")),
+        }
+    }
+
+    fn save_project_dialog(&mut self) {
+        self.commit_editor_into(None);
+        let Some(p) = self.project.as_mut() else { return };
+        let def = p.path.with_extension("tdcat.json");
+        if let Some(path) = rfd::FileDialog::new()
+            .set_file_name(def.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default())
+            .add_filter("td.cat project", &["json"])
+            .save_file()
+        {
+            if let Some(st) = &self.store {
+                let _ = p.commit(st, "save (gui)");
+            }
+            let r = p.save_project(&path);
+            self.logln(match r {
+                Ok(_) => format!("saved {}", path.display()),
+                Err(e) => format!("⚠ {e:#}"),
+            });
+        }
+    }
+
+    fn export(&mut self, fmt: &str, ext: &str) {
+        self.commit_editor_into(None);
+        let Some(p) = &self.project else { return };
+        let def = format!("{}.{}.{}", p.path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default(), p.doc.tgt_lang, ext);
+        if let Some(path) = rfd::FileDialog::new().set_file_name(def).save_file() {
+            let r = core::export_cat(p, fmt, &path);
+            self.logln(match r {
+                Ok(_) => format!("{} → {}", fmt, path.display()),
+                Err(e) => format!("⚠ {e:#}"),
+            });
+        }
+    }
+
+    fn import_cat(&mut self) {
+        let Some(path) = rfd::FileDialog::new().add_filter("XLIFF / SDLXLIFF", &["xlf", "xliff", "sdlxliff", "mqxliff"]).pick_file() else { return };
+        let Some(p) = self.project.as_mut() else { return };
+        let r = core::import_cat(p, &path);
+        match r {
+            Ok(r) => {
+                let m = format!("import: {} updated · {} unknown · {} tag errors", r.updated, r.unknown_ids.len(), r.tag_errors.len());
+                self.rebuild_rows();
+                self.editor_for = None;
+                self.sync_editor();
+                self.logln(m);
+            }
+            Err(e) => self.logln(format!("⚠ {e:#}")),
+        }
+    }
+
+    fn left_panel(&mut self, ui: &mut egui::Ui) {
+        let Some(p) = &self.project else {
+            ui.label(RichText::new(self.tr("parts")).strong());
+            return;
+        };
+        let st = p.doc.stats();
+        ui.label(RichText::new(&p.doc.src).strong());
+        ui.label(format!("{} · {} → {}", p.doc.kind.as_str().to_uppercase(), p.doc.src_lang, p.doc.tgt_lang));
+        let frac = if st.translatable > 0 { st.translated as f32 / st.translatable as f32 } else { 0.0 };
+        ui.add(egui::ProgressBar::new(frac).text(format!("{}/{} · {} {}", st.translated, st.translatable, st.words, self.tr("words"))));
+        ui.separator();
+        ui.label(RichText::new(self.tr("parts")).strong());
+        let mut new_filter = self.part_filter;
+        let mut goto_page: Option<usize> = None;
+        egui::ScrollArea::vertical().id_salt("parts").max_height(ui.available_height() * 0.45).show(ui, |ui| {
+            if ui.selectable_label(new_filter.is_none(), self.tr("all")).clicked() {
+                new_filter = None;
+            }
+            for (i, part) in p.doc.parts.iter().enumerate() {
+                let total: usize = part.blocks.iter().filter(|b| b.translate == Translate::Yes).map(|b| b.segments.len()).sum();
+                let done: usize =
+                    part.blocks.iter().filter(|b| b.translate == Translate::Yes).flat_map(|b| b.segments.iter()).filter(|s| s.target.is_some()).count();
+                let label = match part.kind {
+                    PartKind::Page => format!("{} {}", self.tr("page"), i + 1),
+                    _ => short_part(&part.name),
+                };
+                let mark = if total == 0 {
+                    "·"
+                } else if done == total {
+                    "✔"
+                } else if done > 0 {
+                    "◐"
+                } else {
+                    "○"
+                };
+                if ui.selectable_label(new_filter == Some(i), format!("{mark} {label}  ({done}/{total})")).clicked() {
+                    new_filter = Some(i);
+                    goto_page = Some(i);
+                }
+            }
+        });
+        if new_filter != self.part_filter {
+            self.part_filter = new_filter;
+            if let Some(g) = goto_page {
+                self.page = g;
+            }
+            self.rebuild_rows();
+        }
+        ui.separator();
+        ui.label(RichText::new(self.tr("blocks")).strong());
+        let Some(p) = &self.project else { return };
+        let mut pick: Option<(usize, usize)> = None;
+        let mut toggle: Option<(usize, usize, Translate)> = None;
+        let sel = self.selected_row();
+        egui::ScrollArea::vertical().id_salt("blocks").show(ui, |ui| {
+            for (pi, part) in p.doc.parts.iter().enumerate() {
+                if self.part_filter.map_or(false, |x| x != pi) {
+                    continue;
+                }
+                for (bi, b) in part.blocks.iter().enumerate() {
+                    let (icon, col) = match b.translate {
+                        Translate::Yes => ("●", GREEN),
+                        Translate::No => ("🔒", GREY),
+                        Translate::Ask => ("?", AMBER),
+                    };
+                    let text: String = seg::plain_text(&b.source()).chars().take(38).collect();
+                    let selected = sel.map_or(false, |r| r.p == pi && r.b == bi);
+                    let resp = ui.selectable_label(
+                        selected,
+                        RichText::new(format!("{icon} {:<9} {text}", kind_short(b.kind))).color(if selected { Color32::BLACK } else { col }).size(12.5),
+                    );
+                    let resp = if let Some(w) = &b.why { resp.on_hover_text(w) } else { resp };
+                    if resp.clicked() {
+                        pick = Some((pi, bi));
+                    }
+                    resp.context_menu(|ui| {
+                        for (tv, k) in [(Translate::Yes, "yes"), (Translate::No, "no"), (Translate::Ask, "ask")] {
+                            if ui.button(format!("{}: {}", t(self.lang, "translate_block"), t(self.lang, k))).clicked() {
+                                toggle = Some((pi, bi, tv));
+                                ui.close();
+                            }
+                        }
+                    });
+                }
+            }
+        });
+        if let Some((pi, bi, tv)) = toggle {
+            self.set_block_translate(pi, bi, tv);
+        }
+        if let Some((pi, bi)) = pick {
+            self.select_block(pi, bi);
+        }
+    }
+
+    fn set_block_translate(&mut self, pi: usize, bi: usize, tv: Translate) {
+        if let Some(p) = self.project.as_mut() {
+            let b = &mut p.doc.parts[pi].blocks[bi];
+            b.translate = tv;
+            b.why = Some("set by user".into());
+            if let Some(st) = &self.store {
+                let _ = st.log_event("user:gui", "block", &b.id, "translate", &serde_json::json!({"value": format!("{tv:?}")}));
+            }
+        }
+        if tv != Translate::Yes {
+            self.show_locked = true;
+        }
+        self.rebuild_rows();
+    }
+
+    fn select_block(&mut self, pi: usize, bi: usize) {
+        if let Some(i) = self.rows.iter().position(|r| r.p == pi && r.b == bi) {
+            self.select(i);
+        } else {
+            self.show_locked = true;
+            self.part_filter = None;
+            self.rebuild_rows();
+            if let Some(i) = self.rows.iter().position(|r| r.p == pi && r.b == bi) {
+                self.select(i);
+            }
+        }
+        if self.project.as_ref().map_or(false, |p| p.doc.kind == DocKind::Pdf) {
+            self.page = pi;
+        }
+    }
+
+    fn right_panel(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            for (tab, k) in [(RightTab::Inspector, "inspector"), (RightTab::Tm, "tm"), (RightTab::Terms, "terms"), (RightTab::History, "history")] {
+                let label = match tab {
+                    RightTab::Tm => format!("{} ({})", t(self.lang, k), self.tm_matches.len()),
+                    RightTab::Terms => format!("{} ({})", t(self.lang, k), self.term_hits.len()),
+                    _ => t(self.lang, k).to_string(),
+                };
+                ui.selectable_value(&mut self.right_tab, tab, label);
+            }
+        });
+        ui.separator();
+        let Some(r) = self.selected_row() else { return };
+        let (Some(b), Some(s)) = (self.block_at(r).cloned(), self.seg_at(r).cloned()) else { return };
+        match self.right_tab {
+            RightTab::Inspector => {
+                egui::Grid::new("insp").num_columns(2).spacing([10.0, 4.0]).show(ui, |ui| {
+                    ui.label("ID");
+                    ui.monospace(&s.id);
+                    ui.end_row();
+                    ui.label("Block");
+                    ui.monospace(format!("{} · {:?}", b.id, b.kind));
+                    ui.end_row();
+                    ui.label(self.tr("status"));
+                    ui.label(status_rich(s.status));
+                    ui.end_row();
+                    ui.label(self.tr("origin"));
+                    ui.label(format!("{:?}{}", s.origin, s.provider.as_ref().map(|p| format!(" · {p}")).unwrap_or_default()));
+                    ui.end_row();
+                    if let Some(m) = s.match_score {
+                        ui.label(self.tr("match"));
+                        ui.label(format!("{m}%"));
+                        ui.end_row();
+                    }
+                    if let Some(sid) = &b.style {
+                        if let Some(stl) = self.project.as_ref().and_then(|p| p.doc.style(sid)) {
+                            ui.label(self.tr("style"));
+                            ui.label(format!(
+                                "{} {}{}{}{}",
+                                stl.font_family.as_deref().unwrap_or("—"),
+                                stl.size_pt.map(|v| format!("{v:.1} pt")).unwrap_or_default(),
+                                if stl.bold { " B" } else { "" },
+                                if stl.italic { " I" } else { "" },
+                                stl.color.as_ref().map(|c| format!(" {}", c.to_css())).unwrap_or_default()
+                            ));
+                            ui.end_row();
+                        }
+                    }
+                    if let Some(bb) = b.bbox {
+                        ui.label("bbox");
+                        ui.monospace(format!("{:.1}, {:.1}, {:.1}, {:.1}", bb[0], bb[1], bb[2], bb[3]));
+                        ui.end_row();
+                    }
+                    ui.label(self.tr("quotes"));
+                    ui.label(self.project.as_ref().map(|p| p.doc.quote_policy.name.clone()).unwrap_or_default());
+                    ui.end_row();
+                });
+                if !b.tags.is_empty() {
+                    ui.separator();
+                    ui.label(RichText::new(self.tr("tags")).strong());
+                    ui.horizontal_wrapped(|ui| {
+                        for tg in b.tags.iter().filter(|tg| s.source.contains(&format!("id=\"{}\"", tg.id))) {
+                            let txt = if tg.kind == TagKind::G {
+                                format!("{{{}}}…{{/{}}} {}", tg.id, tg.id, tg.label)
+                            } else {
+                                format!("{{{}/}} {}", tg.id, tg.label)
+                            };
+                            ui.label(RichText::new(txt).monospace().background_color(GREEN_LIGHT));
+                        }
+                    });
+                }
+                if let Some(n) = &s.note {
+                    ui.colored_label(AMBER, n);
+                }
+                ui.separator();
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(self.tr("translate_block"));
+                    for (tv, k) in [(Translate::Yes, "yes"), (Translate::No, "no"), (Translate::Ask, "ask")] {
+                        if ui.selectable_label(b.translate == tv, t(self.lang, k)).clicked() && b.translate != tv {
+                            self.set_block_translate(r.p, r.b, tv);
+                        }
+                    }
+                });
+            }
+            RightTab::Tm => {
+                if self.tm_matches.is_empty() {
+                    ui.label(RichText::new(self.tr("no_tm")).color(GREY));
+                }
+                let mut insert: Option<String> = None;
+                for (i, m) in self.tm_matches.iter().enumerate() {
+                    egui::Frame::group(ui.style()).show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            let col = if m.score >= 100 {
+                                GREEN
+                            } else if m.score >= 85 {
+                                AMBER
+                            } else {
+                                GREY
+                            };
+                            ui.label(RichText::new(format!("{}%", m.score)).strong().color(col));
+                            ui.label(RichText::new(format!("Ctrl+{}", i + 1)).small().color(GREY));
+                            if ui.small_button(t(self.lang, "insert")).clicked() {
+                                insert = Some(m.tgt.clone());
+                            }
+                        });
+                        ui.label(RichText::new(seg::to_display(&m.src)).color(GREY));
+                        ui.label(seg::to_display(&m.tgt));
+                    });
+                }
+                if let Some(x) = insert {
+                    self.editor = seg::to_display(&x);
+                }
+            }
+            RightTab::Terms => {
+                if self.term_hits.is_empty() {
+                    ui.label(RichText::new(self.tr("no_terms")).color(GREY));
+                }
+                let mut ins: Option<String> = None;
+                for (a, b) in &self.term_hits {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(a).strong());
+                        ui.label("→");
+                        if ui.link(b).clicked() {
+                            ins = Some(b.clone());
+                        }
+                    });
+                }
+                if let Some(x) = ins {
+                    if !self.editor.is_empty() && !self.editor.ends_with(' ') {
+                        self.editor.push(' ');
+                    }
+                    self.editor.push_str(&x);
+                }
+            }
+            RightTab::History => {
+                if let Some(st) = &self.store {
+                    for h in st.segment_history(&s.id).unwrap_or_default().iter().rev().take(30) {
+                        ui.label(
+                            RichText::new(format!(
+                                "{} · {} · {}",
+                                h["at"].as_str().unwrap_or(""),
+                                h["status"].as_str().unwrap_or(""),
+                                h["author"].as_str().unwrap_or("")
+                            ))
+                            .small()
+                            .color(GREY),
+                        );
+                        ui.label(seg::to_display(h["tgt"].as_str().unwrap_or("")));
+                        ui.separator();
+                    }
+                }
+            }
+        }
+    }
+
+    fn preview(&mut self, ui: &mut egui::Ui) {
+        let Some(p) = &self.project else { return };
+        let n_pages = p.doc.parts.len();
+        let Some(engine) = self.engine.clone() else { return };
+        ui.horizontal(|ui| {
+            if ui.small_button("◀").clicked() && self.page > 0 {
+                self.page -= 1;
+            }
+            ui.label(format!("{} {}/{}", t(self.lang, "page"), self.page + 1, n_pages));
+            if ui.small_button("▶").clicked() && self.page + 1 < n_pages {
+                self.page += 1;
+            }
+            ui.separator();
+            ui.selectable_value(&mut self.preview_mode, PreviewMode::Original, t(self.lang, "original"));
+            ui.add_enabled_ui(self.translated_pdf.is_some(), |ui| {
+                ui.selectable_value(&mut self.preview_mode, PreviewMode::Translated, t(self.lang, "translated"));
+            });
+        });
+        let mode = if self.translated_pdf.is_none() { PreviewMode::Original } else { self.preview_mode };
+        let key = (self.page, mode, if mode == PreviewMode::Translated { self.translated_version } else { 0 });
+        if self.preview_tex.as_ref().map(|(k, _, _)| *k) != Some(key) {
+            let bytes = if mode == PreviewMode::Translated { self.translated_pdf.as_deref().unwrap_or(&p.original) } else { &p.original };
+            match engine.render_page(bytes, self.page, 1100) {
+                Ok(img) => {
+                    let size = [img.width() as usize, img.height() as usize];
+                    let ci = egui::ColorImage::from_rgba_unmultiplied(size, img.as_raw());
+                    let tex = ui.ctx().load_texture("page", ci, egui::TextureOptions::LINEAR);
+                    self.preview_tex = Some((key, tex, size));
+                }
+                Err(e) => {
+                    ui.colored_label(RED, format!("{e}"));
+                    return;
+                }
+            }
+        }
+        let Some((_, tex, size)) = &self.preview_tex else { return };
+        let Some(part) = p.doc.parts.get(self.page) else { return };
+        let (pw, ph) = (part.width.unwrap_or(595.0), part.height.unwrap_or(842.0));
+        let sel = self.selected_row();
+        let mut clicked_block: Option<usize> = None;
+        egui::ScrollArea::both().id_salt("preview").show(ui, |ui| {
+            let avail = ui.available_width().max(200.0);
+            let w = avail.min(size[0] as f32);
+            let h = w * size[1] as f32 / size[0] as f32;
+            let resp = ui.add(egui::Image::from_texture(egui::load::SizedTexture::new(tex.id(), Vec2::new(w, h))).sense(Sense::click()));
+            let rect = resp.rect;
+            let sx = rect.width() / pw;
+            let sy = rect.height() / ph;
+            let painter = ui.painter_at(rect);
+            for (bi, b) in part.blocks.iter().enumerate() {
+                let Some(bb) = b.bbox else { continue };
+                let r = egui::Rect::from_min_max(
+                    egui::pos2(rect.left() + bb[0] * sx, rect.top() + bb[1] * sy),
+                    egui::pos2(rect.left() + bb[2] * sx, rect.top() + bb[3] * sy),
+                )
+                .expand(2.0);
+                let is_sel = sel.map_or(false, |s| s.p == self.page && s.b == bi);
+                let col = match b.translate {
+                    Translate::Yes => {
+                        if b.is_translated() {
+                            GREEN
+                        } else {
+                            Color32::from_rgb(70, 130, 200)
+                        }
+                    }
+                    Translate::No => GREY,
+                    Translate::Ask => AMBER,
+                };
+                if is_sel {
+                    painter.rect_filled(r, CornerRadius::same(2), Color32::from_rgba_unmultiplied(22, 101, 52, 40));
+                    painter.rect_stroke(r, CornerRadius::same(2), Stroke::new(2.0, GREEN), StrokeKind::Outside);
+                } else {
+                    painter.rect_stroke(r, CornerRadius::same(2), Stroke::new(0.8, col.gamma_multiply(0.7)), StrokeKind::Outside);
+                }
+            }
+            if resp.clicked() {
+                if let Some(pos) = resp.interact_pointer_pos() {
+                    let x = (pos.x - rect.left()) / sx;
+                    let y = (pos.y - rect.top()) / sy;
+                    clicked_block = part
+                        .blocks
+                        .iter()
+                        .position(|b| b.bbox.map_or(false, |bb| x >= bb[0] - 2.0 && x <= bb[2] + 2.0 && y >= bb[1] - 2.0 && y <= bb[3] + 2.0));
+                }
+            }
+        });
+        if let Some(bi) = clicked_block {
+            let pi = self.page;
+            self.select_block(pi, bi);
+        }
+    }
+
+    fn grid(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.label("🔎");
+            let r = ui.add(egui::TextEdit::singleline(&mut self.filter_text).hint_text(t(self.lang, "filter")).desired_width(180.0));
+            let mut changed = r.changed();
+            changed |= ui.checkbox(&mut self.only_untranslated, t(self.lang, "only_untranslated")).changed();
+            changed |= ui.checkbox(&mut self.show_locked, t(self.lang, "show_locked")).changed();
+            if changed {
+                self.rebuild_rows();
+            }
+            ui.label(RichText::new(format!("{} {}", self.rows.len(), t(self.lang, "segments"))).color(GREY));
+        });
+        let row_h = 22.0;
+        let total_w = ui.available_width();
+        let col_n = 42.0;
+        let col_st = 26.0;
+        let col_m = 46.0;
+        let col_txt = ((total_w - col_n - col_st - col_m - 30.0) / 2.0).max(120.0);
+        // header
+        ui.horizontal(|ui| {
+            ui.add_sized([col_n, 18.0], egui::Label::new(RichText::new("#").strong()));
+            ui.add_sized(
+                [col_txt, 18.0],
+                egui::Label::new(
+                    RichText::new(format!("{} ({})", t(self.lang, "source"), self.project.as_ref().map(|p| p.doc.src_lang.clone()).unwrap_or_default()))
+                        .strong(),
+                ),
+            );
+            ui.add_sized(
+                [col_txt, 18.0],
+                egui::Label::new(
+                    RichText::new(format!("{} ({})", t(self.lang, "target"), self.project.as_ref().map(|p| p.doc.tgt_lang.clone()).unwrap_or_default()))
+                        .strong(),
+                ),
+            );
+            ui.add_sized([col_st, 18.0], egui::Label::new(RichText::new("✓").strong()));
+            ui.add_sized([col_m, 18.0], egui::Label::new(RichText::new("%").strong()));
+        });
+        ui.separator();
+        let n = self.rows.len();
+        let mut clicked: Option<usize> = None;
+        let sel = self.selected;
+        let scroll_to = if self.scroll_to_selected { sel } else { None };
+        self.scroll_to_selected = false;
+        let mut sa = egui::ScrollArea::vertical().id_salt("grid").auto_shrink([false, false]);
+        if let Some(i) = scroll_to {
+            let target = (i as f32) * (row_h + ui.spacing().item_spacing.y) - 60.0;
+            sa = sa.vertical_scroll_offset(target.max(0.0));
+        }
+        sa.show_rows(ui, row_h, n, |ui, range| {
+            for i in range {
+                let r = self.rows[i];
+                let (Some(b), Some(s)) = (self.block_at(r), self.seg_at(r)) else { continue };
+                let locked = b.translate != Translate::Yes || s.locked;
+                let is_sel = sel == Some(i);
+                let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), row_h), Sense::click());
+                if is_sel {
+                    ui.painter().rect_filled(rect, CornerRadius::same(3), Color32::from_rgb(214, 236, 221));
+                } else if resp.hovered() {
+                    ui.painter().rect_filled(rect, CornerRadius::same(3), Color32::from_rgb(238, 243, 240));
+                }
+                let mut x = rect.left();
+                let y = rect.center().y;
+                let font = egui::FontId::proportional(13.5);
+                let painter = ui.painter_at(rect);
+                painter.text(egui::pos2(x + 4.0, y), egui::Align2::LEFT_CENTER, format!("{}", i + 1), egui::FontId::monospace(11.5), GREY);
+                x += col_n;
+                let src = seg::to_display(&s.source);
+                let tgt = s.target.as_deref().map(seg::to_display).unwrap_or_default();
+                let clip_src = egui::Rect::from_min_max(egui::pos2(x, rect.top()), egui::pos2(x + col_txt - 6.0, rect.bottom()));
+                ui.painter_at(clip_src).text(
+                    egui::pos2(x, y),
+                    egui::Align2::LEFT_CENTER,
+                    one_line(&src),
+                    font.clone(),
+                    if locked { GREY } else { Color32::from_rgb(30, 40, 35) },
+                );
+                x += col_txt;
+                let clip_tgt = egui::Rect::from_min_max(egui::pos2(x, rect.top()), egui::pos2(x + col_txt - 6.0, rect.bottom()));
+                ui.painter_at(clip_tgt).text(egui::pos2(x, y), egui::Align2::LEFT_CENTER, one_line(&tgt), font.clone(), Color32::from_rgb(15, 60, 35));
+                x += col_txt;
+                let (sym, col) = if locked {
+                    ("🔒", GREY)
+                } else {
+                    match s.status {
+                        SegStatus::NotTranslated => ("○", GREY),
+                        SegStatus::Translated => ("✎", Color32::from_rgb(60, 120, 190)),
+                        SegStatus::Reviewed => ("✔", GREEN),
+                        SegStatus::Approved => ("✔✔", GREEN),
+                        SegStatus::Rejected => ("✖", RED),
+                    }
+                };
+                let sym = if s.note.is_some() && !locked { "⚠" } else { sym };
+                painter.text(
+                    egui::pos2(x + 4.0, y),
+                    egui::Align2::LEFT_CENTER,
+                    sym,
+                    egui::FontId::proportional(13.0),
+                    if s.note.is_some() { AMBER } else { col },
+                );
+                x += col_st;
+                if let Some(m) = s.match_score {
+                    let c = if m >= 100 {
+                        GREEN
+                    } else if m >= 85 {
+                        AMBER
+                    } else {
+                        GREY
+                    };
+                    painter.text(egui::pos2(x + 4.0, y), egui::Align2::LEFT_CENTER, format!("{m}"), egui::FontId::monospace(11.5), c);
+                } else if s.origin == Origin::Mt {
+                    painter.text(egui::pos2(x + 4.0, y), egui::Align2::LEFT_CENTER, "MT", egui::FontId::monospace(11.0), GREY);
+                }
+                if resp.clicked() {
+                    clicked = Some(i);
+                }
+            }
+        });
+        if let Some(i) = clicked {
+            self.select(i);
+        }
+    }
+
+    fn editor_panel(&mut self, ui: &mut egui::Ui) {
+        let Some(r) = self.selected_row() else {
+            ui.label(RichText::new(t(self.lang, "drop_hint")).color(GREY));
+            return;
+        };
+        let (Some(b), Some(s)) = (self.block_at(r).cloned(), self.seg_at(r).cloned()) else { return };
+        let locked = b.translate != Translate::Yes || s.locked;
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(format!("#{} · {} · {:?}", self.selected.unwrap_or(0) + 1, s.id, b.kind)).small().color(GREY));
+            ui.label(status_rich(s.status));
+        });
+        egui::Frame::new().fill(Color32::from_rgb(241, 245, 243)).corner_radius(4).inner_margin(6).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(RichText::new(seg::to_display(&s.source)).size(14.5));
+        });
+        let empties: Vec<String> = b.tags.iter().filter(|t| t.kind == TagKind::X).map(|t| t.id.clone()).collect();
+        let resp = ui.add_enabled(
+            !locked,
+            egui::TextEdit::multiline(&mut self.editor)
+                .desired_rows(3)
+                .desired_width(f32::INFINITY)
+                .font(egui::FontId::proportional(14.5))
+                .hint_text(t(self.lang, "target")),
+        );
+        if resp.changed() {
+            // live tag check
+            let m = seg::from_display(&self.editor, &empties);
+            let chk = seg::check_tags(&s.source, &m);
+            if !chk.is_ok() && !self.editor.is_empty() {
+                self.status = format!("{}: −{:?} +{:?}", t(self.lang, "tags_bad"), chk.missing, chk.extra);
+            }
+        }
+        ui.horizontal_wrapped(|ui| {
+            if ui.add_enabled(!locked, egui::Button::new(RichText::new(t(self.lang, "confirm")).color(Color32::WHITE)).fill(GREEN)).clicked() {
+                self.confirm_and_next(SegStatus::Translated);
+            }
+            if ui.add_enabled(!locked && s.target.is_some(), egui::Button::new(t(self.lang, "reviewed"))).clicked() {
+                self.commit_editor_into(Some(SegStatus::Reviewed));
+                self.rebuild_rows();
+            }
+            if ui.add_enabled(!locked && s.status == SegStatus::Reviewed, egui::Button::new(t(self.lang, "approve"))).clicked() {
+                self.commit_editor_into(Some(SegStatus::Approved));
+            }
+            if ui.add_enabled(!locked && s.target.is_some(), egui::Button::new(t(self.lang, "reject"))).clicked() {
+                self.commit_editor_into(Some(SegStatus::Rejected));
+            }
+            if ui.add_enabled(!locked, egui::Button::new(t(self.lang, "copy_source"))).clicked() {
+                self.editor = seg::to_display(&s.source);
+            }
+            if ui.add_enabled(!locked && self.busy.is_none(), egui::Button::new(t(self.lang, "translate_sel"))).clicked() {
+                let id = s.id.clone();
+                self.start_translate(vec![id]);
+            }
+            ui.separator();
+            if ui.button(t(self.lang, "prev")).clicked() {
+                let i = self.selected.unwrap_or(0).saturating_sub(1);
+                self.select(i);
+            }
+            if ui.button(t(self.lang, "next")).clicked() {
+                let i = self.selected.map(|i| i + 1).unwrap_or(0);
+                self.select(i);
+            }
+        });
+    }
+
+    fn hotkeys(&mut self, ctx: &egui::Context) {
+        if self.project.is_none() || self.busy.is_some() {
+            return;
+        }
+        let (enter, up, down, r, s, ins, n1, n2, n3) = ctx.input_mut(|i| {
+            let c = egui::Modifiers::COMMAND;
+            (
+                i.consume_key(c, egui::Key::Enter),
+                i.consume_key(c, egui::Key::ArrowUp),
+                i.consume_key(c, egui::Key::ArrowDown),
+                i.consume_key(c, egui::Key::R),
+                i.consume_key(c, egui::Key::S),
+                i.consume_key(c, egui::Key::Insert) || i.consume_key(c | egui::Modifiers::SHIFT, egui::Key::S),
+                i.consume_key(c, egui::Key::Num1),
+                i.consume_key(c, egui::Key::Num2),
+                i.consume_key(c, egui::Key::Num3),
+            )
+        });
+        if enter {
+            self.confirm_and_next(SegStatus::Translated);
+        }
+        if up {
+            let i = self.selected.unwrap_or(0).saturating_sub(1);
+            self.select(i);
+        }
+        if down {
+            let i = self.selected.map(|i| i + 1).unwrap_or(0);
+            self.select(i);
+        }
+        if r {
+            self.commit_editor_into(Some(SegStatus::Reviewed));
+            self.rebuild_rows();
+        }
+        if s {
+            self.save_project_dialog();
+        }
+        if ins {
+            if let Some(src) = self.selected_row().and_then(|r| self.seg_at(r)).map(|s| seg::to_display(&s.source)) {
+                self.editor = src;
+            }
+        }
+        for (k, idx) in [(n1, 0), (n2, 1), (n3, 2)] {
+            if k {
+                if let Some(m) = self.tm_matches.get(idx) {
+                    self.editor = seg::to_display(&m.tgt);
+                }
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------ windows
+
+    fn settings_window(&mut self, ctx: &egui::Context) {
+        let mut open = self.show_settings;
+        let mut save = false;
+        let mut refresh = false;
+        let lang = self.lang;
+        egui::Window::new(format!("⚙ {}", t(lang, "settings"))).open(&mut open).default_width(560.0).show(ctx, |ui| {
+            let s = &mut self.settings;
+            egui::Grid::new("settings").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
+                ui.label(t(lang, "provider"));
+                egui::ComboBox::from_id_salt("prov2").selected_text(provider_label(&s.provider.kind)).show_ui(ui, |ui| {
+                    for k in ProviderConfig::kinds() {
+                        ui.selectable_value(&mut s.provider.kind, k.to_string(), provider_label(k));
+                    }
+                });
+                ui.end_row();
+                if matches!(s.provider.kind.as_str(), "deepl" | "gemini" | "claude" | "openai") {
+                    ui.label(t(lang, "api_key"));
+                    ui.add(egui::TextEdit::singleline(&mut s.provider.api_key).password(true).desired_width(320.0).hint_text(env_hint(&s.provider.kind)));
+                    ui.end_row();
+                }
+                if matches!(s.provider.kind.as_str(), "gemini" | "claude" | "ollama" | "openai") {
+                    ui.label(t(lang, "model"));
+                    ui.horizontal(|ui| {
+                        egui::ComboBox::from_id_salt("model")
+                            .selected_text(if s.provider.model.is_empty() { "default" } else { s.provider.model.as_str() })
+                            .width(260.0)
+                            .show_ui(ui, |ui| {
+                                for m in &self.models {
+                                    ui.selectable_value(&mut s.provider.model, m.clone(), m);
+                                }
+                            });
+                        if ui.button("⟳").on_hover_text(t(lang, "refresh_models")).clicked() {
+                            refresh = true;
+                        }
+                    });
+                    ui.end_row();
+                    ui.label("");
+                    ui.add(egui::TextEdit::singleline(&mut s.provider.model).desired_width(320.0).hint_text("model id"));
+                    ui.end_row();
+                }
+                if matches!(s.provider.kind.as_str(), "ollama" | "openai" | "deepl") {
+                    ui.label(t(lang, "base_url"));
+                    ui.add(egui::TextEdit::singleline(&mut s.provider.base_url).desired_width(320.0).hint_text(match s.provider.kind.as_str() {
+                        "ollama" => "http://localhost:11434",
+                        "openai" => "http://localhost:1234 (LM Studio) / https://api.openai.com",
+                        _ => "auto (api-free for :fx keys)",
+                    }));
+                    ui.end_row();
+                }
+                if s.provider.kind == "deepl" {
+                    ui.label(t(lang, "deepl_glossary"));
+                    ui.horizontal(|ui| {
+                        ui.add(egui::TextEdit::singleline(&mut s.provider.glossary_id).desired_width(260.0));
+                        if ui.button("⟳").on_hover_text("DeepL glossaries").clicked() {
+                            refresh = true;
+                        }
+                    });
+                    ui.end_row();
+                    if !self.models.is_empty() {
+                        ui.label("");
+                        egui::ComboBox::from_id_salt("dg").selected_text("…").show_ui(ui, |ui| {
+                            for m in &self.models {
+                                if ui.selectable_label(false, m).clicked() {
+                                    s.provider.glossary_id = m.split(' ').next().unwrap_or("").to_string();
+                                }
+                            }
+                        });
+                        ui.end_row();
+                    }
+                    ui.label("Formality");
+                    egui::ComboBox::from_id_salt("form")
+                        .selected_text(if s.provider.formality.is_empty() { "default" } else { s.provider.formality.as_str() })
+                        .show_ui(ui, |ui| {
+                            for f in ["default", "more", "less", "prefer_more", "prefer_less"] {
+                                ui.selectable_value(&mut s.provider.formality, f.to_string(), f);
+                            }
+                        });
+                    ui.end_row();
+                }
+                ui.label("Batch");
+                ui.add(egui::Slider::new(&mut s.provider.batch, 1..=50));
+                ui.end_row();
+                ui.label(t(lang, "languages"));
+                ui.horizontal(|ui| {
+                    ui.add(egui::TextEdit::singleline(&mut s.src_lang).desired_width(50.0));
+                    ui.label("→");
+                    ui.add(egui::TextEdit::singleline(&mut s.tgt_lang).desired_width(50.0));
+                });
+                ui.end_row();
+                ui.label(t(lang, "quotes"));
+                egui::ComboBox::from_id_salt("q").selected_text(&s.quote_policy).show_ui(ui, |ui| {
+                    for q in ["preserve", "target-uk", "target-uk-02bc"] {
+                        ui.selectable_value(&mut s.quote_policy, q.to_string(), q);
+                    }
+                });
+                ui.end_row();
+                ui.label(t(lang, "tm_threshold"));
+                ui.add(egui::Slider::new(&mut s.tm_threshold, 50..=100));
+                ui.end_row();
+                ui.label(t(lang, "tm_auto"));
+                ui.horizontal(|ui| {
+                    ui.radio_value(&mut s.tm_auto_insert, 100, "100%");
+                    ui.radio_value(&mut s.tm_auto_insert, 101, "101% (context)");
+                });
+                ui.end_row();
+                ui.label("");
+                ui.checkbox(&mut s.protect_numbers, t(lang, "protect_numbers"));
+                ui.end_row();
+                ui.label("");
+                ui.checkbox(&mut s.translate_ask_blocks, t(lang, "translate_ask"));
+                ui.end_row();
+                ui.label(t(lang, "font_override"));
+                ui.horizontal(|ui| {
+                    ui.add(egui::TextEdit::singleline(&mut s.font_override).desired_width(260.0).hint_text("auto"));
+                    if ui.button(t(lang, "browse")).clicked() {
+                        if let Some(f) = rfd::FileDialog::new().add_filter("Font", &["ttf", "otf"]).pick_file() {
+                            s.font_override = f.display().to_string();
+                        }
+                    }
+                });
+                ui.end_row();
+                ui.label(t(lang, "pdfium_dir"));
+                ui.horizontal(|ui| {
+                    ui.add(egui::TextEdit::singleline(&mut s.pdfium_dir).desired_width(260.0).hint_text("auto"));
+                    if ui.button(t(lang, "browse")).clicked() {
+                        if let Some(f) = rfd::FileDialog::new().pick_folder() {
+                            s.pdfium_dir = f.display().to_string();
+                        }
+                    }
+                });
+                ui.end_row();
+            });
+            ui.separator();
+            ui.label(t(lang, "dnt"));
+            let mut dnt = s.do_not_translate.join("\n");
+            if ui.add(egui::TextEdit::multiline(&mut dnt).desired_rows(3).desired_width(f32::INFINITY)).changed() {
+                s.do_not_translate = dnt.lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect();
+            }
+            ui.separator();
+            ui.label(RichText::new(t(lang, "provider_sees")).small().color(GREY));
+            ui.horizontal(|ui| {
+                if ui.button(RichText::new("💾 OK").strong()).clicked() {
+                    save = true;
+                }
+            });
+        });
+        if refresh {
+            self.refresh_models();
+        }
+        if save {
+            let _ = self.settings.save();
+            self.reload_glossary_cache();
+            if self.engine.is_none() && !self.settings.pdfium_dir.is_empty() {
+                self.engine = PdfEngine::load(Some(Path::new(&self.settings.pdfium_dir))).ok().map(Arc::new);
+            }
+            if let Some(p) = self.project.as_mut() {
+                p.doc.quote_policy = QuotePolicy::by_name(&self.settings.quote_policy);
+                p.doc.src_lang = self.settings.src_lang.clone();
+                p.doc.tgt_lang = self.settings.tgt_lang.clone();
+            }
+            self.logln("settings saved");
+            open = false;
+        }
+        self.show_settings = open;
+    }
+
+    fn glossary_window(&mut self, ctx: &egui::Context) {
+        let mut open = self.show_glossaries;
+        let lang = self.lang;
+        let Some(store) = &self.store else { return };
+        let gl = store.glossaries().unwrap_or_default();
+        let mut changed_sel = false;
+        let mut msg: Option<String> = None;
+        egui::Window::new(format!("📚 {}", t(lang, "glossaries"))).open(&mut open).default_size([860.0, 560.0]).show(ctx, |ui| {
+            ui.columns(2, |cols| {
+                let ui = &mut cols[0];
+                ui.label(RichText::new(t(lang, "use_glossaries")).strong());
+                egui::ScrollArea::vertical().id_salt("gl").max_height(260.0).show(ui, |ui| {
+                    for g in &gl {
+                        ui.horizontal(|ui| {
+                            let mut on = self.settings.glossaries.contains(&g.id);
+                            if ui.checkbox(&mut on, "").changed() {
+                                if on {
+                                    self.settings.glossaries.push(g.id);
+                                } else {
+                                    self.settings.glossaries.retain(|x| *x != g.id);
+                                }
+                                changed_sel = true;
+                            }
+                            if let Some(pos) = self.settings.glossaries.iter().position(|x| *x == g.id) {
+                                ui.label(RichText::new(format!("{}", pos + 1)).strong().color(GREEN));
+                                if ui.small_button("▲").clicked() && pos > 0 {
+                                    self.settings.glossaries.swap(pos, pos - 1);
+                                    changed_sel = true;
+                                }
+                            }
+                            let label =
+                                format!("{} · {} · {}→{} · {} · {}", g.name, g.kind, g.src_lang, g.tgt_lang, g.terms, g.category.clone().unwrap_or_default());
+                            if ui.selectable_label(self.gui_glossary.selected == Some(g.id), label).clicked() {
+                                self.gui_glossary.selected = Some(g.id);
+                            }
+                        });
+                    }
+                });
+                ui.separator();
+                ui.label(RichText::new(t(lang, "create")).strong());
+                egui::Grid::new("newg").num_columns(2).show(ui, |ui| {
+                    ui.label(t(lang, "name"));
+                    ui.text_edit_singleline(&mut self.gui_glossary.new_name);
+                    ui.end_row();
+                    ui.label(t(lang, "category"));
+                    ui.add(egui::TextEdit::singleline(&mut self.gui_glossary.new_cat).hint_text("лісове господарство/ДЗЗ"));
+                    ui.end_row();
+                    ui.label(t(lang, "kind"));
+                    ui.horizontal(|ui| {
+                        ui.radio_value(&mut self.gui_glossary.new_kind, "base".to_string(), "base");
+                        ui.radio_value(&mut self.gui_glossary.new_kind, "temp".to_string(), "temp");
+                    });
+                    ui.end_row();
+                });
+                if ui.button(t(lang, "create")).clicked() && !self.gui_glossary.new_name.trim().is_empty() {
+                    let cat = if self.gui_glossary.new_cat.trim().is_empty() { None } else { store.category_path(&self.gui_glossary.new_cat).ok().flatten() };
+                    match store.create_glossary(
+                        self.gui_glossary.new_name.trim(),
+                        cat,
+                        &self.gui_glossary.new_kind,
+                        &self.settings.src_lang,
+                        &self.settings.tgt_lang,
+                        "gui",
+                    ) {
+                        Ok(id) => {
+                            self.gui_glossary.selected = Some(id);
+                            self.gui_glossary.new_name.clear();
+                        }
+                        Err(e) => msg = Some(format!("⚠ {e}")),
+                    }
+                }
+                if let Ok((_, conflicts)) = store.merge(&self.settings.glossaries, &[]) {
+                    if !conflicts.is_empty() {
+                        ui.separator();
+                        ui.label(RichText::new(t(lang, "conflicts")).strong().color(AMBER));
+                        for c in conflicts.iter().take(20) {
+                            ui.label(format!("{}: «{}» ({}) ↔ «{}» ({})", c.src, c.a, c.a_from, c.b, c.b_from));
+                        }
+                    }
+                }
+
+                let ui = &mut cols[1];
+                let Some(gid) = self.gui_glossary.selected else { return };
+                ui.horizontal(|ui| {
+                    if ui.button(t(lang, "import_csv")).clicked() {
+                        if let Some(f) = rfd::FileDialog::new().add_filter("CSV/TSV", &["csv", "tsv", "txt"]).pick_file() {
+                            msg = Some(match std::fs::read_to_string(&f).map_err(anyhow::Error::from).and_then(|s| store.import_csv(gid, &s, "user:gui")) {
+                                Ok(n) => format!("{n} terms imported"),
+                                Err(e) => format!("⚠ {e}"),
+                            });
+                        }
+                    }
+                    if ui.button(t(lang, "export_tbx")).clicked() {
+                        if let Some(f) = rfd::FileDialog::new().set_file_name("glossary.tbx").save_file() {
+                            if let Ok(s) = store.export_tbx(gid) {
+                                let _ = std::fs::write(f, s);
+                            }
+                        }
+                    }
+                });
+                ui.label(RichText::new(t(lang, "add_term")).strong());
+                ui.horizontal(|ui| {
+                    ui.add(egui::TextEdit::singleline(&mut self.gui_glossary.term_src).desired_width(130.0).hint_text("source"));
+                    ui.add(egui::TextEdit::singleline(&mut self.gui_glossary.term_tgt).desired_width(130.0).hint_text("target"));
+                });
+                ui.horizontal(|ui| {
+                    ui.add(egui::TextEdit::singleline(&mut self.gui_glossary.term_url).desired_width(180.0).hint_text("URL"));
+                    ui.checkbox(&mut self.gui_glossary.term_verified, t(lang, "verified"));
+                    if ui.button("+").clicked() && !self.gui_glossary.term_src.trim().is_empty() {
+                        let g = &self.gui_glossary;
+                        let url = if g.term_url.trim().is_empty() { None } else { Some(g.term_url.trim()) };
+                        let _ = store.upsert_term(
+                            gid,
+                            g.term_src.trim(),
+                            g.term_tgt.trim(),
+                            if g.term_verified { "verified" } else { "unverified" },
+                            url,
+                            None,
+                            g.term_src.trim() == g.term_tgt.trim(),
+                            "user:gui",
+                        );
+                        self.gui_glossary.term_src.clear();
+                        self.gui_glossary.term_tgt.clear();
+                        self.gui_glossary.term_url.clear();
+                        changed_sel = true;
+                    }
+                });
+                ui.separator();
+                egui::ScrollArea::vertical().id_salt("terms").show(ui, |ui| {
+                    egui::Grid::new("tt").striped(true).num_columns(3).show(ui, |ui| {
+                        for tr in store.terms(gid).unwrap_or_default() {
+                            ui.label(&tr.src);
+                            ui.label(&tr.tgt);
+                            let col = if tr.status == "verified" { GREEN } else { AMBER };
+                            let r =
+                                ui.label(RichText::new(if tr.status == "verified" { t(lang, "verified") } else { t(lang, "unverified") }).color(col).small());
+                            if let Some(u) = &tr.source_url {
+                                r.on_hover_text(u);
+                            }
+                            ui.end_row();
+                        }
+                    });
+                });
+            });
+        });
+        if let Some(m) = msg {
+            self.logln(m);
+        }
+        if changed_sel {
+            let _ = self.settings.save();
+            self.reload_glossary_cache();
+        }
+        self.show_glossaries = open;
+    }
+
+    fn qa_window(&mut self, ctx: &egui::Context) {
+        let mut open = self.show_qa;
+        let lang = self.lang;
+        let mut goto: Option<String> = None;
+        let Some(r) = self.qa_report.clone() else {
+            self.show_qa = false;
+            return;
+        };
+        egui::Window::new(format!("✓ {}", t(lang, "qa_report"))).open(&mut open).default_size([720.0, 480.0]).show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                let col = if r.passed() { GREEN } else { RED };
+                ui.label(RichText::new(&r.status).strong().size(18.0).color(col));
+                for (k, v) in &r.gates {
+                    ui.label(RichText::new(format!("{k} {v}")).small().background_color(if v == "PASS" {
+                        GREEN_LIGHT
+                    } else {
+                        Color32::from_rgb(253, 226, 225)
+                    }));
+                }
+            });
+            ui.label(RichText::new(r.soft.iter().map(|(k, v)| format!("{k}: {v}")).collect::<Vec<_>>().join(" · ")).small().color(GREY));
+            if let Some(out) = &self.last_output {
+                ui.horizontal(|ui| {
+                    if ui.button(t(lang, "open_file")).clicked() {
+                        open_in_shell(out);
+                    }
+                    if ui.button(t(lang, "open_folder")).clicked() {
+                        if let Some(d) = out.parent() {
+                            open_in_shell(d);
+                        }
+                    }
+                    if ui.button(t(lang, "open_html")).clicked() {
+                        let html = PathBuf::from(format!("{}.qa.html", out.with_extension("").display()));
+                        let _ = std::fs::write(&html, qa::to_html(&r));
+                        open_in_shell(&html);
+                    }
+                });
+            }
+            ui.separator();
+            egui::ScrollArea::vertical().show(ui, |ui| {
+                for i in &r.issues {
+                    ui.horizontal(|ui| {
+                        let col = if i.severity == qa::Severity::Error { RED } else { AMBER };
+                        ui.label(RichText::new(&i.gate).color(col).strong());
+                        if let Some(s) = &i.segment {
+                            if ui.link(s).clicked() {
+                                goto = Some(s.clone());
+                            }
+                        }
+                        ui.label(&i.message);
+                    });
+                }
+            });
+        });
+        if let Some(id) = goto {
+            self.show_locked = true;
+            self.only_untranslated = false;
+            self.part_filter = None;
+            self.filter_text.clear();
+            self.rebuild_rows();
+            if let Some(i) = self.rows.iter().position(|r| self.seg_at(*r).map_or(false, |s| s.id == id)) {
+                self.select(i);
+            }
+        }
+        self.show_qa = open;
+    }
+
+    fn history_window(&mut self, ctx: &egui::Context) {
+        let mut open = self.show_history;
+        let lang = self.lang;
+        let Some(store) = &self.store else { return };
+        egui::Window::new(format!("🕓 {}", t(lang, "events"))).open(&mut open).default_size([760.0, 460.0]).show(ctx, |ui| {
+            match store.verify_chain() {
+                Ok(None) => ui.colored_label(GREEN, t(lang, "chain_ok")),
+                Ok(Some(id)) => ui.colored_label(RED, format!("{} {id}", t(lang, "chain_bad"))),
+                Err(e) => ui.colored_label(RED, e.to_string()),
+            };
+            ui.separator();
+            ui.label(RichText::new("Jobs").strong());
+            for j in store.jobs(10).unwrap_or_default() {
+                ui.label(
+                    RichText::new(format!(
+                        "{} · {} · {} · {}",
+                        j["started_at"].as_str().unwrap_or(""),
+                        j["document"].as_str().unwrap_or(""),
+                        j["scenario"].as_str().unwrap_or(""),
+                        j["target"].as_str().unwrap_or("—")
+                    ))
+                    .small(),
+                );
+            }
+            ui.separator();
+            egui::ScrollArea::vertical().show(ui, |ui| {
+                for e in store.events(200).unwrap_or_default() {
+                    ui.label(
+                        RichText::new(format!(
+                            "{} · {} · {} {} · {} · {}",
+                            e.at,
+                            e.actor,
+                            e.entity,
+                            e.entity_id.unwrap_or_default(),
+                            e.action,
+                            e.payload.unwrap_or_default().chars().take(120).collect::<String>()
+                        ))
+                        .small()
+                        .monospace(),
+                    );
+                }
+            });
+            ui.separator();
+            ui.label(RichText::new("Log").strong());
+            for l in self.log.iter().rev().take(20) {
+                ui.label(RichText::new(l).small());
+            }
+        });
+        self.show_history = open;
+    }
+
+    fn about_window(&mut self, ctx: &egui::Context) {
+        let mut open = self.show_about;
+        egui::Window::new("td.cat").open(&mut open).resizable(false).show(ctx, |ui| {
+            ui.label(RichText::new(format!("td.cat {}", env!("CARGO_PKG_VERSION"))).strong().size(18.0).color(GREEN));
+            ui.label("Layout-preserving CAT translator for PDF, DOCX and PPTX.");
+            ui.label("Перекладач PDF, DOCX і PPTX зі збереженням верстки.");
+            ui.label(format!("PDFium: {}", self.engine.as_ref().map(|e| e.library_path.clone()).unwrap_or_else(|| "—".into())));
+            ui.label(format!("DB: {}", Store::default_path().display()));
+            ui.hyperlink_to("github.com/yevheniikhan/td.cat", "https://github.com/yevheniikhan/td.cat");
+            ui.label(RichText::new("MIT OR Apache-2.0").small().color(GREY));
+        });
+        self.show_about = open;
+    }
+}
+
+impl eframe::App for TdApp {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        self.poll_jobs(&ctx);
+        // Drag & drop
+        let dropped: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).filter(|p| !p.as_os_str().is_empty()).collect());
+        if let Some(p) = dropped.into_iter().next() {
+            self.open_path(p);
+        }
+        self.hotkeys(&ctx);
+
+        egui::Panel::top("cmd")
+            .frame(egui::Frame::side_top_panel(&ctx.global_style()).inner_margin(egui::Margin::symmetric(10, 6)))
+            .show(ui, |ui| self.command_bar(ui));
+        egui::Panel::bottom("status").show(ui, |ui| {
+            ui.horizontal(|ui| {
+                if let Some(b) = &self.busy {
+                    ui.spinner();
+                    ui.label(b);
+                    let (d, n) = self.progress;
+                    if n > 0 {
+                        ui.add(egui::ProgressBar::new(d as f32 / n as f32).desired_width(220.0).text(format!("{d}/{n}")));
+                    }
+                }
+                ui.label(RichText::new(&self.status).small());
+            });
+        });
+        if self.project.is_some() || self.busy.is_some() {
+            egui::Panel::left("left").default_size(280.0).min_size(240.0).resizable(true).show(ui, |ui| self.left_panel(ui));
+            egui::Panel::right("right")
+                .default_size(340.0)
+                .min_size(280.0)
+                .resizable(true)
+                .show(ui, |ui| egui::ScrollArea::vertical().id_salt("right").show(ui, |ui| self.right_panel(ui)));
+        }
+        let is_pdf = self.project.as_ref().map_or(false, |p| p.doc.kind == DocKind::Pdf) && self.engine.is_some();
+        egui::CentralPanel::default().show(ui, |ui| {
+            if self.project.is_none() {
+                ui.vertical_centered(|ui| {
+                    ui.add_space(ui.available_height() * 0.3);
+                    ui.label(RichText::new("td.cat").size(42.0).strong().color(GREEN));
+                    ui.label(RichText::new(t(self.lang, "drop_hint")).size(16.0).color(GREY));
+                    ui.add_space(12.0);
+                    if self.busy.is_none() && ui.button(RichText::new(format!("📂 {}", t(self.lang, "open"))).size(16.0)).clicked() {
+                        self.open_dialog();
+                    }
+                    if self.engine.is_none() {
+                        ui.add_space(8.0);
+                        ui.label(RichText::new(t(self.lang, "pdfium_missing")).color(AMBER));
+                    }
+                });
+                return;
+            }
+            egui::Panel::bottom("editor").resizable(true).default_size(210.0).show(ui, |ui| self.editor_panel(ui));
+            if is_pdf {
+                egui::Panel::bottom("grid").resizable(true).default_size(ui.available_height() * 0.42).show(ui, |ui| self.grid(ui));
+                egui::CentralPanel::default().show(ui, |ui| self.preview(ui));
+            } else {
+                egui::CentralPanel::default().show(ui, |ui| self.grid(ui));
+            }
+        });
+
+        if self.show_settings {
+            self.settings_window(&ctx);
+        }
+        if self.show_glossaries {
+            self.glossary_window(&ctx);
+        }
+        if self.show_qa {
+            self.qa_window(&ctx);
+        }
+        if self.show_history {
+            self.history_window(&ctx);
+        }
+        if self.show_about {
+            self.about_window(&ctx);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------- helpers
+
+fn provider_label(k: &str) -> &'static str {
+    match k {
+        "deepl" => "DeepL",
+        "gemini" => "Google Gemini",
+        "claude" => "Anthropic Claude",
+        "ollama" => "Ollama (local)",
+        "openai" => "OpenAI-compatible",
+        "pseudo" => "Pseudo (test layout)",
+        "copy" => "Copy source",
+        _ => "?",
+    }
+}
+
+fn env_hint(k: &str) -> &'static str {
+    match k {
+        "deepl" => "or DEEPL_AUTH_KEY",
+        "gemini" => "or GEMINI_API_KEY",
+        "claude" => "or ANTHROPIC_API_KEY",
+        "openai" => "or OPENAI_API_KEY",
+        _ => "",
+    }
+}
+
+fn status_rich(s: SegStatus) -> RichText {
+    let (txt, col) = match s {
+        SegStatus::NotTranslated => ("not translated", GREY),
+        SegStatus::Translated => ("translated", Color32::from_rgb(60, 120, 190)),
+        SegStatus::Reviewed => ("reviewed", GREEN),
+        SegStatus::Approved => ("approved", GREEN),
+        SegStatus::Rejected => ("rejected", RED),
+    };
+    RichText::new(txt).color(col).strong()
+}
+
+fn kind_short(k: BlockKind) -> &'static str {
+    match k {
+        BlockKind::Paragraph => "para",
+        BlockKind::Heading => "heading",
+        BlockKind::ListItem => "list",
+        BlockKind::TableCell => "cell",
+        BlockKind::Caption => "caption",
+        BlockKind::PageHeader => "header",
+        BlockKind::PageFooter => "footer",
+        BlockKind::PageNumber => "page-no",
+        BlockKind::Footnote => "footnote",
+        BlockKind::Formula => "formula",
+        BlockKind::Code => "code",
+        BlockKind::Shape => "shape",
+        BlockKind::Other => "other",
+    }
+}
+
+fn short_part(name: &str) -> String {
+    name.rsplit('/').next().unwrap_or(name).trim_end_matches(".xml").to_string()
+}
+
+fn one_line(s: &str) -> String {
+    let t: String = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    if t.chars().count() > 240 {
+        t.chars().take(240).collect::<String>() + "…"
+    } else {
+        t
+    }
+}
+
+fn open_in_shell(p: &Path) {
+    #[cfg(windows)]
+    {
+        let _ = std::process::Command::new("explorer").arg(p).spawn();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = std::process::Command::new("open").arg(p).spawn();
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let _ = std::process::Command::new("xdg-open").arg(p).spawn();
+    }
+}

@@ -1,0 +1,56 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+  PDFIUM_RELEASE: chromium%2F8179
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build
+        run: cargo build --release -p tdcat
+      - name: PDFium
+        shell: bash
+        run: |
+          mkdir -p pdfium && curl -sSL "https://github.com/bblanchon/pdfium-binaries/releases/download/${PDFIUM_RELEASE}/pdfium-win-x64.tgz" | tar xz -C pdfium
+      - name: Test
+        shell: bash
+        run: TDCAT_PDFIUM_DIR="$GITHUB_WORKSPACE/pdfium/bin" cargo test --release --workspace
+      - name: Package
+        shell: pwsh
+        run: |
+          $ver = if ($env:GITHUB_REF_TYPE -eq 'tag') { $env:GITHUB_REF_NAME } else { "dev-$($env:GITHUB_SHA.Substring(0,7))" }
+          $dir = "td.cat-$ver-windows-x64"
+          New-Item -ItemType Directory -Force -Path "$dir/fonts", "$dir/docs", "$dir/licenses" | Out-Null
+          Copy-Item target/release/tdcat.exe, target/release/tdcat-gui.exe $dir
+          Copy-Item pdfium/bin/pdfium.dll $dir
+          Copy-Item README.md, CHANGELOG.md, LICENSE-MIT, LICENSE-APACHE $dir
+          Copy-Item docs/*.md "$dir/docs"
+          Copy-Item pdfium/LICENSE "$dir/licenses/PDFium-LICENSE.txt" -ErrorAction SilentlyContinue
+          Copy-Item packaging/fonts-README.txt "$dir/fonts/README.txt"
+          Copy-Item fixtures/forestry_report.docx, fixtures/forest_slides.pptx, fixtures/forest_brochure.pdf "$dir/docs"
+          Compress-Archive -Path $dir -DestinationPath "$dir.zip"
+          "ZIP=$dir.zip" | Out-File -FilePath $env:GITHUB_ENV -Append
+      - uses: actions/upload-artifact@v4
+        with:
+          name: td.cat-windows-x64
+          path: ${{ env.ZIP }}
+      - name: GitHub release
+        if: github.ref_type == 'tag'
+        uses: softprops/action-gh-release@v2
+        with:
+          files: ${{ env.ZIP }}
+          generate_release_notes: true
+          prerelease: ${{ contains(github.ref_name, '-') || startsWith(github.ref_name, 'v0.') }}

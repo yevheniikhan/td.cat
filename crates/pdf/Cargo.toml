@@ -1,0 +1,17 @@
+[package]
+name = "tdcat-pdf"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[dependencies]
+tdcat-ir.workspace = true
+tdcat-segment.workspace = true
+pdfium-render.workspace = true
+ttf-parser.workspace = true
+anyhow.workspace = true
+image.workspace = true
+serde.workspace = true

@@ -1,0 +1,51 @@
+[workspace]
+resolver = "2"
+members = ["crates/*", "app"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.95"
+license = "MIT OR Apache-2.0"
+authors = ["Pavlo Kravets"]
+repository = "https://github.com/yevheniikhan/td.cat"
+
+[workspace.dependencies]
+tdcat-ir = { path = "crates/ir" }
+tdcat-segment = { path = "crates/segment" }
+tdcat-ooxml = { path = "crates/ooxml" }
+tdcat-pdf = { path = "crates/pdf" }
+tdcat-providers = { path = "crates/providers" }
+tdcat-cat = { path = "crates/cat" }
+tdcat-store = { path = "crates/store" }
+tdcat-qa = { path = "crates/qa" }
+tdcat-core = { path = "crates/core" }
+tdcat-mcp = { path = "crates/mcp" }
+
+anyhow = "1"
+thiserror = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+quick-xml = "0.42"
+zip = { version = "9", default-features = false, features = ["deflate"] }
+regex = "1"
+sha2 = "0.11"
+hex = "0.4"
+once_cell = "1"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+rusqlite = { version = "0.43", features = ["bundled"] }
+strsim = "0.11"
+pdfium-render = "0.9"
+ttf-parser = "0.25"
+reqwest = { version = "0.13", default-features = false, features = ["blocking", "json", "native-tls", "charset", "http2"] }
+clap = { version = "4", features = ["derive"] }
+eframe = "0.38"
+rfd = "0.18"
+image = { version = "0.25", default-features = false, features = ["png"] }
+tempfile = "3"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 4
+strip = true

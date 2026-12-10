@@ -1,0 +1,9 @@
+/target
+/pdfium
+*.tdcat.json
+*.qa.html
+*.qa.json
+/fixtures/*.uk.*
+/fixtures/*.xlf
+/fixtures/*.sdlxliff
+.DS_Store

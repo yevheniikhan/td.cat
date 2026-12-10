@@ -1,0 +1,45 @@
+[package]
+name = "tdcat"
+description = "td.cat — layout-preserving CAT translator for PDF, DOCX and PPTX"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+build = "build.rs"
+
+[lib]
+name = "tdcat_app"
+path = "src/lib.rs"
+
+[[bin]]
+name = "tdcat"
+path = "src/main.rs"
+
+[[bin]]
+name = "tdcat-gui"
+path = "src/bin/tdcat-gui.rs"
+
+[dependencies]
+tdcat-core.workspace = true
+tdcat-ir.workspace = true
+tdcat-segment.workspace = true
+tdcat-providers.workspace = true
+tdcat-store.workspace = true
+tdcat-mcp.workspace = true
+tdcat-pdf.workspace = true
+clap.workspace = true
+anyhow.workspace = true
+serde_json.workspace = true
+eframe.workspace = true
+rfd.workspace = true
+image.workspace = true
+
+[build-dependencies]
+winresource = "0.1"
+
+[package.metadata.winresource]
+ProductName = "td.cat"
+FileDescription = "td.cat — layout-preserving CAT translator"
+LegalCopyright = "© 2026 Pavlo Kravets. MIT OR Apache-2.0"

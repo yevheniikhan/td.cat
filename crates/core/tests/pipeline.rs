@@ -1,0 +1,88 @@
+//! End-to-end: fixture → IR → TM → provider → assemble → QA → re-parse.
+
+use std::path::PathBuf;
+use tdcat_core::{self as core, pdf::PdfEngine, store::Store, Project, Settings, TranslateOptions};
+use tdcat_ir::*;
+
+fn fixture(name: &str) -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures").join(name)
+}
+
+fn run(name: &str, provider: &str) -> Option<(Project, PathBuf, tdcat_core::qa::Report)> {
+    let src = fixture(name);
+    let engine = PdfEngine::load(None).ok();
+    if DocKind::from_path(&src) == Some(DocKind::Pdf) && engine.is_none() {
+        eprintln!("skipping {name}: no PDFium");
+        return None;
+    }
+    let dir = tempdir();
+    let work = dir.join(name);
+    std::fs::copy(&src, &work).unwrap();
+    let settings = Settings { provider: tdcat_providers::ProviderConfig::parse_spec(provider), ..Default::default() };
+    let store = Store::open_memory().unwrap();
+    let mut p = Project::open(&work, engine.as_ref(), &settings).unwrap();
+    let prov = tdcat_providers::build(&settings.provider).unwrap();
+    let mut opts = TranslateOptions { protect_numbers: provider != "copy", ..Default::default() };
+    let st = core::translate(&mut p, prov.as_ref(), &mut opts).unwrap();
+    assert_eq!(st.tag_problems, 0, "{name}: provider kept tags");
+    let out = core::assemble(&p, None, engine.as_ref(), &settings).unwrap();
+    let report = core::run_qa(&p, &out.layout, &[], &settings);
+    p.commit(&store, "test").unwrap();
+    Some((p, out.path, report))
+}
+
+fn tempdir() -> PathBuf {
+    let d = std::env::temp_dir().join(format!(
+        "tdcat-test-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+    ));
+    std::fs::create_dir_all(&d).unwrap();
+    d
+}
+
+#[test]
+fn docx_pseudo_roundtrip() {
+    let Some((p, out, report)) = run("forestry_report.docx", "pseudo") else { return };
+    assert!(report.passed(), "{:#?}", report.issues);
+    let again = tdcat_core::ooxml::parse(&std::fs::read(out).unwrap(), "x.docx", DocKind::Docx).unwrap();
+    assert_eq!(again.parts.len(), p.doc.parts.len());
+    let text: String = again.segments().map(|s| s.source.clone()).collect();
+    assert!(text.contains("Ẃé") || text.contains("çömpütéd"), "pseudo text written back");
+    assert!(text.contains("NДVI"), "{text}");
+}
+
+#[test]
+fn pptx_copy_is_lossless() {
+    let Some((p, out, report)) = run("forest_slides.pptx", "copy") else { return };
+    assert!(report.passed());
+    let again = tdcat_core::ooxml::parse(&std::fs::read(out).unwrap(), "x.pptx", DocKind::Pptx).unwrap();
+    let a: Vec<String> = p.doc.segments().map(|s| s.source.clone()).collect();
+    let b: Vec<String> = again.segments().map(|s| s.source.clone()).collect();
+    assert_eq!(a, b, "copying the source must reproduce the same segments");
+}
+
+#[test]
+fn pdf_pseudo_overlay_passes_gates() {
+    let Some((_, out, report)) = run("forest_brochure.pdf", "pseudo") else { return };
+    assert!(out.exists());
+    for g in ["tags", "locked_blocks", "glyphs", "empty"] {
+        assert_eq!(report.gates[g], "PASS", "{g}: {:#?}", report.issues);
+    }
+}
+
+#[test]
+fn xliff_roundtrip_with_reference() {
+    let src = fixture("forestry_report.docx");
+    let settings = Settings::default();
+    let mut p = Project::open(&src, None, &settings).unwrap();
+    let x = tdcat_core::cat::export_xliff2(&p.doc);
+    // fill one target like a CAT tool would
+    let first = p.doc.translatable().next().unwrap().1.clone();
+    let filled = x.replacen(&format!("<segment id=\"{}\" state=\"initial\">", first.id), &format!("<segment id=\"{}\" state=\"reviewed\">", first.id), 1);
+    let src_xml = format!("<source>{}</source>", tdcat_core::cat::to_xliff2_inline(&first.source));
+    let filled = filled.replacen(&src_xml, &format!("{src_xml}<target>Зміна лісового покриву в Київській області</target>"), 1);
+    let r = tdcat_core::cat::import_xliff2(&mut p.doc, &filled).unwrap();
+    assert_eq!(r.updated, 1);
+    assert_eq!(p.doc.segment_mut(&first.id).unwrap().status, SegStatus::Reviewed);
+}

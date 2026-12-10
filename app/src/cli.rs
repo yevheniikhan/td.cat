@@ -1,0 +1,498 @@
+//! Command-line interface: `tdcat <command>`.
+
+use anyhow::{anyhow, bail, Result};
+use clap::{Parser, Subcommand};
+use std::path::{Path, PathBuf};
+use tdcat_core::{self as core, pdf::PdfEngine, store::Store, Project, Settings, TranslateOptions};
+use tdcat_ir::{Translate, *};
+use tdcat_providers::ProviderConfig;
+
+#[derive(Parser)]
+#[command(name = "tdcat", version, about = "td.cat — layout-preserving CAT translator for PDF, DOCX and PPTX", long_about = None)]
+pub struct Cli {
+    /// SQLite database (TM, glossaries, history). Default: %APPDATA%\td.cat\tdcat.db
+    #[arg(long, global = true)]
+    db: Option<PathBuf>,
+    /// Directory with pdfium.dll / libpdfium.so
+    #[arg(long, global = true)]
+    pdfium: Option<PathBuf>,
+    #[command(subcommand)]
+    cmd: Option<Cmd>,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// Show the structure of a document: parts, blocks, classification, word count
+    Info {
+        file: PathBuf,
+        /// Print every block
+        #[arg(long)]
+        blocks: bool,
+    },
+    /// Translate a document end-to-end: IR → TM → provider → assemble → QA
+    Translate {
+        file: PathBuf,
+        /// deepl | gemini[:model] | claude[:model] | ollama[:model] | openai[:model] | pseudo | copy
+        #[arg(short, long, default_value = "pseudo")]
+        provider: String,
+        #[arg(long, default_value = "en")]
+        from: String,
+        #[arg(long, default_value = "uk")]
+        to: String,
+        #[arg(short, long)]
+        out: Option<PathBuf>,
+        /// preserve | target-uk | target-uk-02bc
+        #[arg(long, default_value = "target-uk")]
+        quotes: String,
+        /// Glossary IDs from the database, in priority order (comma separated)
+        #[arg(long, value_delimiter = ',')]
+        glossary: Vec<i64>,
+        /// DeepL account glossary ID
+        #[arg(long)]
+        deepl_glossary: Option<String>,
+        /// Base URL for ollama/openai-compatible servers
+        #[arg(long)]
+        base_url: Option<String>,
+        /// Also translate repeated headers/footers (blocks classified "ask")
+        #[arg(long)]
+        include_ask: bool,
+        /// Don't touch numbers (no protection/locale conversion)
+        #[arg(long)]
+        no_protect_numbers: bool,
+        /// Write the QA report (JSON + HTML) next to the output
+        #[arg(long, default_value_t = true)]
+        report: bool,
+        /// Also save the IR project (*.tdcat.json)
+        #[arg(long)]
+        save_project: bool,
+    },
+    /// Export for CAT tools (after TM pre-translation)
+    Export {
+        file: PathBuf,
+        /// xliff2 | sdlxliff | bilingual-docx | ir-xml | ir-json
+        #[arg(short, long, default_value = "xliff2")]
+        format: String,
+        #[arg(short, long)]
+        out: Option<PathBuf>,
+        #[arg(long, default_value = "en")]
+        from: String,
+        #[arg(long, default_value = "uk")]
+        to: String,
+    },
+    /// Import an XLIFF 2.0 / SDLXLIFF returned by Trados/memoQ and assemble the target file
+    Import {
+        file: PathBuf,
+        cat_file: PathBuf,
+        #[arg(short, long)]
+        out: Option<PathBuf>,
+        #[arg(long, default_value = "en")]
+        from: String,
+        #[arg(long, default_value = "uk")]
+        to: String,
+        #[arg(long, default_value = "target-uk")]
+        quotes: String,
+    },
+    /// Translation memory
+    Tm {
+        #[command(subcommand)]
+        cmd: TmCmd,
+    },
+    /// Glossaries (SQLite, taxonomy, merge)
+    Glossary {
+        #[command(subcommand)]
+        cmd: GlossaryCmd,
+    },
+    /// List live models (gemini, claude, ollama, openai) or DeepL glossaries
+    Models {
+        provider: String,
+        #[arg(long)]
+        base_url: Option<String>,
+    },
+    /// Render a PDF page to PNG (preview / visual QA)
+    Render {
+        file: PathBuf,
+        #[arg(short, long, default_value_t = 0)]
+        page: usize,
+        #[arg(short, long, default_value_t = 1200)]
+        width: i32,
+        #[arg(short, long)]
+        out: PathBuf,
+    },
+    /// Audit log: verify the hash chain or show recent events
+    Audit {
+        #[arg(long)]
+        verify: bool,
+        #[arg(long, default_value_t = 20)]
+        last: usize,
+    },
+    /// Run the MCP server on stdio (for Claude Desktop / Claude Code)
+    Mcp,
+    /// Start the graphical interface
+    Gui,
+}
+
+#[derive(Subcommand)]
+enum TmCmd {
+    Import {
+        tmx: PathBuf,
+        #[arg(long, default_value = "en")]
+        from: String,
+        #[arg(long, default_value = "uk")]
+        to: String,
+    },
+    Export {
+        tmx: PathBuf,
+        #[arg(long, default_value = "en")]
+        from: String,
+        #[arg(long, default_value = "uk")]
+        to: String,
+    },
+    Lookup {
+        text: String,
+        #[arg(long, default_value = "en")]
+        from: String,
+        #[arg(long, default_value = "uk")]
+        to: String,
+        #[arg(long, default_value_t = 70)]
+        threshold: u8,
+    },
+    Stats,
+}
+
+#[derive(Subcommand)]
+enum GlossaryCmd {
+    List,
+    /// Create a glossary: --category "forestry/remote sensing"
+    Create {
+        name: String,
+        #[arg(long)]
+        category: Option<String>,
+        /// base | temp
+        #[arg(long, default_value = "base")]
+        kind: String,
+        #[arg(long, default_value = "en")]
+        from: String,
+        #[arg(long, default_value = "uk")]
+        to: String,
+    },
+    /// Import `src;tgt[;verified|unverified[;url]]` lines (CSV/TSV)
+    Import {
+        id: i64,
+        file: PathBuf,
+    },
+    /// Add or update one term
+    Add {
+        id: i64,
+        src: String,
+        tgt: String,
+        #[arg(long, default_value = "verified")]
+        status: String,
+        #[arg(long)]
+        url: Option<String>,
+    },
+    Terms {
+        id: i64,
+    },
+    /// Merge glossaries in priority order and show conflicts
+    Merge {
+        #[arg(value_delimiter = ',')]
+        ids: Vec<i64>,
+    },
+    ExportTbx {
+        id: i64,
+        out: PathBuf,
+    },
+}
+
+fn engine(dir: Option<&Path>, settings: &Settings) -> Option<PdfEngine> {
+    let d = dir.map(Path::to_path_buf).or_else(|| (!settings.pdfium_dir.is_empty()).then(|| PathBuf::from(&settings.pdfium_dir)));
+    PdfEngine::load(d.as_deref()).ok()
+}
+
+fn need_engine(file: &Path, e: &Option<PdfEngine>) -> Result<()> {
+    if DocKind::from_path(file) == Some(DocKind::Pdf) && e.is_none() {
+        bail!("{}", PdfEngine::load(None).err().map(|e| e.to_string()).unwrap_or_default());
+    }
+    Ok(())
+}
+
+pub fn main() {
+    let cli = Cli::parse();
+    if let Err(e) = run(cli) {
+        eprintln!("error: {e:#}");
+        std::process::exit(1);
+    }
+}
+
+fn run(cli: Cli) -> Result<()> {
+    if let Some(db) = &cli.db {
+        std::env::set_var("TDCAT_DB", db);
+    }
+    let mut settings = Settings::load();
+    let Some(cmd) = cli.cmd else {
+        crate::gui::run();
+        return Ok(());
+    };
+    match cmd {
+        Cmd::Gui => crate::gui::run(),
+        Cmd::Mcp => {
+            let store = Store::open(&Store::default_path())?;
+            let e = engine(cli.pdfium.as_deref(), &settings);
+            tdcat_mcp::Server::with(settings, store, e).run_stdio()?;
+        }
+        Cmd::Info { file, blocks } => {
+            let e = engine(cli.pdfium.as_deref(), &settings);
+            need_engine(&file, &e)?;
+            let p = Project::open(&file, e.as_ref(), &settings)?;
+            let st = p.doc.stats();
+            println!("{} ({}) sha256 {}", p.doc.src, p.doc.kind.as_str(), &p.doc.sha256[..16]);
+            println!("parts {}  segments {}  translatable {}  locked/other {}  words {}", p.doc.parts.len(), st.segments, st.translatable, st.locked, st.words);
+            for part in &p.doc.parts {
+                let n_no = part.blocks.iter().filter(|b| b.translate != Translate::Yes).count();
+                println!("  {:<32} {:?}  blocks {}  not-translated {}", part.name, part.kind, part.blocks.len(), n_no);
+                if blocks {
+                    for b in &part.blocks {
+                        let t = tdcat_segment::plain_text(&b.source());
+                        let short: String = t.chars().take(70).collect();
+                        println!(
+                            "    {} {:<11} {:<4} {}{}",
+                            b.id,
+                            format!("{:?}", b.kind),
+                            match b.translate {
+                                Translate::Yes => "yes",
+                                Translate::No => "no",
+                                Translate::Ask => "ask",
+                            },
+                            short,
+                            b.why.as_ref().map(|w| format!("  ({w})")).unwrap_or_default()
+                        );
+                    }
+                }
+            }
+            for (k, v) in &p.doc.meta {
+                if k.ends_with(":scan") {
+                    println!("  note: {k} = {v} (scanned page: OCR is on the roadmap)");
+                }
+            }
+        }
+        Cmd::Translate { file, provider, from, to, out, quotes, glossary, deepl_glossary, base_url, include_ask, no_protect_numbers, report, save_project } => {
+            let e = engine(cli.pdfium.as_deref(), &settings);
+            need_engine(&file, &e)?;
+            settings.src_lang = from;
+            settings.tgt_lang = to;
+            settings.quote_policy = quotes;
+            settings.translate_ask_blocks = include_ask;
+            if !glossary.is_empty() {
+                settings.glossaries = glossary;
+            }
+            let mut pc = ProviderConfig::parse_spec(&provider);
+            if pc.kind == settings.provider.kind {
+                // keep saved key/base url for the same provider
+                let model = pc.model.clone();
+                pc = settings.provider.clone();
+                if !model.is_empty() {
+                    pc.model = model;
+                }
+            }
+            if let Some(g) = deepl_glossary {
+                pc.glossary_id = g;
+            }
+            if let Some(b) = base_url {
+                pc.base_url = b;
+            }
+            let store = Store::open(&Store::default_path())?;
+            let mut p = Project::open(&file, e.as_ref(), &settings)?;
+            let reused = core::incremental_reuse(&mut p, &store)?;
+            let (tm, fuzzy) = core::apply_tm(&mut p, &store, &settings)?;
+            let st = p.doc.stats();
+            eprintln!("segments {} translatable {} words {} | reused {} | TM 100%+ {} | fuzzy {}", st.segments, st.translatable, st.words, reused, tm, fuzzy);
+            let (terms, conflicts) = core::glossary_terms(&store, &settings)?;
+            for c in &conflicts {
+                eprintln!("glossary conflict: {} → «{}» ({}) vs «{}» ({})", c.src, c.a, c.a_from, c.b, c.b_from);
+            }
+            let prov = tdcat_providers::build(&pc)?;
+            let job = store.start_job(&p.doc.sha256, &prov.name(), &serde_json::to_string(&settings.glossaries)?, p.head.as_deref())?;
+            let mut progress = |d: usize, t: usize| eprint!("\rtranslating {d}/{t}   ");
+            let mut opts = TranslateOptions {
+                glossary: terms.clone(),
+                do_not_translate: core::dnt_terms(&store, &settings),
+                protect_numbers: !no_protect_numbers,
+                progress: Some(&mut progress),
+                ..Default::default()
+            };
+            let ts = core::translate(&mut p, prov.as_ref(), &mut opts)?;
+            eprintln!(
+                "\n{} sent, {} ok, {} repaired, {} tag problems, {} placeholder problems",
+                ts.sent, ts.ok, ts.repaired, ts.tag_problems, ts.placeholder_problems
+            );
+            let asm = core::assemble(&p, out.as_deref(), e.as_ref(), &settings)?;
+            let commit = p.commit(&store, &format!("translate with {}", prov.name()))?;
+            store.finish_job(job, &commit, &sha256_hex(&std::fs::read(&asm.path)?), &asm.path.display().to_string())?;
+            store.log_event(
+                "cli",
+                "document",
+                &p.doc.sha256,
+                "translate",
+                &serde_json::json!({"provider": prov.name(), "output": asm.path, "commit": commit}),
+            )?;
+            let r = core::run_qa(&p, &asm.layout, &terms, &settings);
+            println!("output: {}", asm.path.display());
+            println!(
+                "QA: {} ({} errors, {} warnings)  gates: {}",
+                r.status,
+                r.errors(),
+                r.warnings(),
+                r.gates.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join(" ")
+            );
+            if report {
+                let base = asm.path.with_extension("").display().to_string();
+                std::fs::write(format!("{base}.qa.json"), serde_json::to_string_pretty(&r)?)?;
+                std::fs::write(format!("{base}.qa.html"), tdcat_core::qa::to_html(&r))?;
+                println!("report: {base}.qa.html");
+            }
+            if save_project {
+                let pp = asm.path.with_extension("tdcat.json");
+                p.save_project(&pp)?;
+                println!("project: {}", pp.display());
+            }
+        }
+        Cmd::Export { file, format, out, from, to } => {
+            let e = engine(cli.pdfium.as_deref(), &settings);
+            need_engine(&file, &e)?;
+            settings.src_lang = from;
+            settings.tgt_lang = to;
+            let store = Store::open(&Store::default_path())?;
+            let mut p = Project::open(&file, e.as_ref(), &settings)?;
+            core::incremental_reuse(&mut p, &store)?;
+            core::apply_tm(&mut p, &store, &settings)?;
+            p.commit(&store, &format!("export {format}"))?;
+            let ext = match format.as_str() {
+                "sdlxliff" => "sdlxliff",
+                "bilingual-docx" | "docx" => "bilingual.docx",
+                "ir-xml" => "ir.xml",
+                "ir-json" => "ir.json",
+                _ => "xlf",
+            };
+            let out = out.unwrap_or_else(|| file.with_extension(format!("{}.{ext}", p.doc.tgt_lang)));
+            core::export_cat(&p, &format, &out)?;
+            println!("{}", out.display());
+        }
+        Cmd::Import { file, cat_file, out, from, to, quotes } => {
+            let e = engine(cli.pdfium.as_deref(), &settings);
+            need_engine(&file, &e)?;
+            settings.src_lang = from;
+            settings.tgt_lang = to;
+            settings.quote_policy = quotes;
+            let store = Store::open(&Store::default_path())?;
+            let mut p = Project::open(&file, e.as_ref(), &settings)?;
+            let r = core::import_cat(&mut p, &cat_file)?;
+            eprintln!("updated {} segments; unknown ids {}; tag errors {}", r.updated, r.unknown_ids.len(), r.tag_errors.len());
+            for t in r.tag_errors.iter().take(10) {
+                eprintln!("  {t}");
+            }
+            let asm = core::assemble(&p, out.as_deref(), e.as_ref(), &settings)?;
+            p.commit(&store, "import CAT")?;
+            let qa = core::run_qa(&p, &asm.layout, &[], &settings);
+            println!("output: {}\nQA: {}", asm.path.display(), qa.status);
+        }
+        Cmd::Tm { cmd } => {
+            let store = Store::open(&Store::default_path())?;
+            match cmd {
+                TmCmd::Import { tmx, from, to } => println!("imported {} new units", core::import_tmx(&store, &tmx, &from, &to)?),
+                TmCmd::Export { tmx, from, to } => println!("exported {} units", core::export_tmx(&store, &tmx, &from, &to)?),
+                TmCmd::Lookup { text, from, to, threshold } => {
+                    for m in store.tm_lookup(&tdcat_segment::escape(&text), &from, &to, None, None, threshold, 10)? {
+                        println!("{:>3}%  {}  →  {}", m.score, tdcat_segment::plain_text(&m.src), tdcat_segment::plain_text(&m.tgt));
+                    }
+                }
+                TmCmd::Stats => println!("TM units: {}\ndatabase: {}", store.tm_count()?, Store::default_path().display()),
+            }
+        }
+        Cmd::Glossary { cmd } => {
+            let store = Store::open(&Store::default_path())?;
+            match cmd {
+                GlossaryCmd::List => {
+                    for g in store.glossaries()? {
+                        println!(
+                            "{:>4}  {:<30} {:<5} {}→{}  {:>5} terms  {}",
+                            g.id,
+                            g.name,
+                            g.kind,
+                            g.src_lang,
+                            g.tgt_lang,
+                            g.terms,
+                            g.category.unwrap_or_default()
+                        );
+                    }
+                }
+                GlossaryCmd::Create { name, category, kind, from, to } => {
+                    let cat = match category {
+                        Some(c) => store.category_path(&c)?,
+                        None => None,
+                    };
+                    println!("{}", store.create_glossary(&name, cat, &kind, &from, &to, "cli")?);
+                }
+                GlossaryCmd::Import { id, file } => println!("{} terms", store.import_csv(id, &std::fs::read_to_string(file)?, "cli")?),
+                GlossaryCmd::Add { id, src, tgt, status, url } => {
+                    store.upsert_term(id, &src, &tgt, &status, url.as_deref(), None, src == tgt, "cli")?;
+                }
+                GlossaryCmd::Terms { id } => {
+                    for t in store.terms(id)? {
+                        println!("{:<30} {:<30} {:<10} {}", t.src, t.tgt, t.status, t.source_url.unwrap_or_default());
+                    }
+                }
+                GlossaryCmd::Merge { ids } => {
+                    let (m, c) = store.merge(&ids, &[])?;
+                    for t in m {
+                        println!("{:<30} {:<30} {:<10} {}", t.src, t.tgt, t.status, t.from);
+                    }
+                    for x in c {
+                        println!("conflict: {} → «{}» ({}) vs «{}» ({})", x.src, x.a, x.a_from, x.b, x.b_from);
+                    }
+                }
+                GlossaryCmd::ExportTbx { id, out } => std::fs::write(out, store.export_tbx(id)?)?,
+            }
+        }
+        Cmd::Models { provider, base_url } => {
+            let mut pc = ProviderConfig::parse_spec(&provider);
+            if pc.kind == settings.provider.kind {
+                pc.api_key = settings.provider.api_key.clone();
+                pc.base_url = settings.provider.base_url.clone();
+            }
+            if let Some(b) = base_url {
+                pc.base_url = b;
+            }
+            for m in tdcat_providers::list_models(&pc)? {
+                println!("{m}");
+            }
+        }
+        Cmd::Render { file, page, width, out } => {
+            let e = engine(cli.pdfium.as_deref(), &settings).ok_or_else(|| anyhow!("PDFium not found"))?;
+            let img = e.render_page(&std::fs::read(&file)?, page, width)?;
+            img.save(&out)?;
+            println!("{}", out.display());
+        }
+        Cmd::Audit { verify, last } => {
+            let store = Store::open(&Store::default_path())?;
+            if verify {
+                match store.verify_chain()? {
+                    None => println!("audit chain OK"),
+                    Some(id) => bail!("audit chain broken at event {id}"),
+                }
+            }
+            for ev in store.events(last)? {
+                println!(
+                    "{} {:<5} {:<20} {:<10} {:<14} {:<10} {}",
+                    ev.at,
+                    ev.id,
+                    ev.actor,
+                    ev.entity,
+                    ev.entity_id.unwrap_or_default(),
+                    ev.action,
+                    ev.payload.unwrap_or_default()
+                );
+            }
+        }
+    }
+    Ok(())
+}

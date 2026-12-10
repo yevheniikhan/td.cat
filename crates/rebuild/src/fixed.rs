@@ -51,6 +51,10 @@ fn page_boxes(doc: &Document, part: &Part, fonts: &FontSet) -> Vec<BoxText> {
     out
 }
 
+fn pages(doc: &Document) -> impl Iterator<Item = &Part> {
+    doc.parts.iter().filter(|p| p.kind == PartKind::Page)
+}
+
 fn png_of(img: image::RgbaImage) -> Result<Vec<u8>> {
     let mut c = std::io::Cursor::new(Vec::new());
     image::DynamicImage::ImageRgb8(image::DynamicImage::ImageRgba8(img).to_rgb8()).write_to(&mut c, image::ImageFormat::Png)?;
@@ -61,7 +65,7 @@ fn png_of(img: image::RgbaImage) -> Result<Vec<u8>> {
 fn backgrounds(engine: &PdfEngine, original: &[u8], doc: &Document, dpi: f32) -> Result<Vec<Vec<u8>>> {
     let stripped = engine.strip_text(original)?;
     let mut v = vec![];
-    for (i, p) in doc.parts.iter().enumerate() {
+    for (i, p) in pages(doc).enumerate() {
         let w = p.width.unwrap_or(595.0);
         let h = p.height.unwrap_or(842.0);
         v.push(png_of(engine.render_region(&stripped, i, [0.0, 0.0, w, h], dpi)?)?);
@@ -86,7 +90,7 @@ pub fn render_docx_fixed(doc: &Document, engine: &PdfEngine, original: &[u8], fo
     let mut rels = String::new();
     let mut media = vec![];
     let mut id = 1;
-    for (pi, part) in doc.parts.iter().enumerate() {
+    for (pi, part) in pages(doc).enumerate() {
         let (w, h) = (part.width.unwrap_or(595.0), part.height.unwrap_or(842.0));
         let rid = format!("rIdBg{pi}");
         rels.push_str(&format!(
@@ -127,7 +131,7 @@ pub fn render_docx_fixed(doc: &Document, engine: &PdfEngine, original: &[u8], fo
             ));
             id += 1;
         }
-        let last = pi + 1 == doc.parts.len();
+        let last = pi + 1 == pages(doc).count();
         let sect = format!(
             "<w:sectPr><w:pgSz w:w=\"{}\" w:h=\"{}\"/><w:pgMar w:top=\"0\" w:right=\"0\" w:bottom=\"0\" w:left=\"0\" w:header=\"0\" w:footer=\"0\" w:gutter=\"0\"/></w:sectPr>",
             tw(w),
@@ -164,14 +168,14 @@ pub fn render_pptx_fixed(doc: &Document, engine: &PdfEngine, original: &[u8], fo
     }
     let emu = |pt: f32| (pt * 12700.0).round() as i64;
     let bgs = backgrounds(engine, original, doc, 150.0)?;
-    let first = doc.parts.first();
+    let first = pages(doc).next();
     let (w0, h0) = (first.and_then(|p| p.width).unwrap_or(595.0), first.and_then(|p| p.height).unwrap_or(842.0));
     let lang = lang_tag(&doc.tgt_lang);
     let mut parts: Vec<(String, Vec<u8>)> = vec![];
     let mut sld_ids = String::new();
     let mut pres_rels = String::from("<Relationship Id=\"rIdMaster\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideMaster\" Target=\"slideMasters/slideMaster1.xml\"/><Relationship Id=\"rIdTheme\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/theme\" Target=\"theme/theme1.xml\"/>");
     let mut ct_slides = String::new();
-    for (pi, part) in doc.parts.iter().enumerate() {
+    for (pi, part) in pages(doc).enumerate() {
         let n = pi + 1;
         let (w, h) = (part.width.unwrap_or(w0), part.height.unwrap_or(h0));
         let mut shapes = format!(

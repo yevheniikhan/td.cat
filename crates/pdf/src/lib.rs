@@ -24,6 +24,7 @@ use tdcat_segment as seg;
 
 pub mod fonts;
 pub mod layout;
+pub mod meta;
 
 pub use fonts::FontSet;
 
@@ -299,6 +300,67 @@ impl PdfEngine {
                 doc.meta.insert(format!("page:{pno}:scan"), "true".into());
             }
         }
+        // Title, bookmarks and annotation texts (not on the canvas).
+        match meta::extract(bytes) {
+            Ok(info) => {
+                if info.signed {
+                    doc.meta.insert("pdf:signed".into(), "true".into());
+                }
+                if info.tagged {
+                    doc.meta.insert("pdf:tagged".into(), "true".into());
+                }
+                if let Some(l) = info.lang {
+                    doc.meta.insert("pdf:lang".into(), l);
+                }
+                if !info.texts.is_empty() {
+                    let blocks = info
+                        .texts
+                        .into_iter()
+                        .enumerate()
+                        .map(|(i, (loc, text))| {
+                            let anchor = format!("meta#{loc}");
+                            Block {
+                                id: short_hash(&anchor),
+                                kind: if loc == "title" || loc.starts_with("outline") { BlockKind::Heading } else { BlockKind::Other },
+                                ord: i as u32,
+                                bbox: None,
+                                z: 0,
+                                translate: Translate::Yes,
+                                why: Some(
+                                    match loc.split(':').next().unwrap_or("") {
+                                        "title" => "document title",
+                                        "outline" => "bookmark",
+                                        _ => "annotation",
+                                    }
+                                    .into(),
+                                ),
+                                lock_hash: None,
+                                style: None,
+                                tags: vec![],
+                                segments: vec![Segment::new(&format!("{anchor}#0"), seg::escape(&text))],
+                                lines: vec![],
+                                locator: loc,
+                                joiner: " ".into(),
+                                cell: None,
+                                level: None,
+                            }
+                        })
+                        .collect();
+                    doc.parts.push(Part {
+                        name: "meta".into(),
+                        kind: PartKind::Meta,
+                        width: None,
+                        height: None,
+                        unit: String::new(),
+                        blocks,
+                        graphics: vec![],
+                    });
+                }
+            }
+            Err(e) => {
+                doc.meta.insert("pdf:meta_error".into(), e.to_string());
+            }
+        }
         Ok(doc)
     }
 
@@ -307,7 +369,9 @@ impl PdfEngine {
         let mut pdf = self.pdfium.load_pdf_from_byte_slice(original, None)?;
         let mut tokens: HashMap<String, PdfFontToken> = HashMap::new();
         let mut reports = vec![];
-        for part in &doc.parts {
+        layout::set_hyphenation(&doc.tgt_lang);
+        let fits = plan_fits(doc, fonts);
+        for part in doc.parts.iter().filter(|p| p.kind == PartKind::Page) {
             let pno: usize = part.name.trim_start_matches("page:").parse().map_err(|_| anyhow!("bad part {}", part.name))?;
             let h = part.height.unwrap_or(842.0);
             let todo: Vec<&Block> = part.blocks.iter().filter(|b| b.translate == Translate::Yes && b.segments.iter().any(|s| s.target.is_some())).collect();
@@ -356,8 +420,8 @@ impl PdfEngine {
                 let size0 = st.size_pt.unwrap_or(10.0);
                 let pitch = layout::line_pitch(&b.lines).unwrap_or(size0 * 1.2);
                 let align = layout::detect_alignment(&b.lines, &bbox);
-                let free = layout::free_box(part, b, part.width.unwrap_or(595.0), h);
-                let fit = layout::fit_with_free(&face, &target, &bbox, &free, b.lines.len(), size0, pitch / size0, 0.85);
+                let _ = pitch;
+                let Some((fit, sx)) = fits.get(&b.id).cloned() else { continue };
                 // Centred / right-aligned text stays in the original box.
                 let bbox = if align == layout::Align::Left { [bbox[0], bbox[1], bbox[0] + fit.width, bbox[3]] } else { bbox };
                 let color = match &st.color {
@@ -375,7 +439,7 @@ impl PdfEngine {
                     // Inline formatting: split the line into runs of equal bold/italic.
                     let runs = line_runs(line, &styled, &mut cursor, dominant);
                     let run_face = |f: (bool, bool)| if f == dominant { face } else { fonts.pick(&Style { bold: f.0, italic: f.1, ..st.clone() }) };
-                    let lw: f32 = runs.iter().map(|(t, f)| run_face(*f).measure(t, fit.size)).sum();
+                    let lw: f32 = runs.iter().map(|(t, f)| run_face(*f).measure(t, fit.size)).sum::<f32>() * sx;
                     let mut x = match align {
                         layout::Align::Center => bbox[0] + ((bbox[2] - bbox[0]) - lw) / 2.0,
                         layout::Align::Right => bbox[2] - lw,
@@ -384,10 +448,14 @@ impl PdfEngine {
                     for (text, f) in runs {
                         let rf = run_face(f);
                         let tok = tokens.get(&rf.key).copied().unwrap_or(token);
+                        // Horizontal scaling (Tz) for lines that still don't fit: create at x/sx, then scale.
                         let mut obj =
-                            page.objects_mut().create_text_object(PdfPoints::new(x), PdfPoints::new(h - y_top), &text, tok, PdfPoints::new(fit.size))?;
+                            page.objects_mut().create_text_object(PdfPoints::new(x / sx), PdfPoints::new(h - y_top), &text, tok, PdfPoints::new(fit.size))?;
+                        if (sx - 1.0).abs() > 0.001 {
+                            obj.scale(sx, 1.0)?;
+                        }
                         obj.set_fill_color(color)?;
-                        x += rf.measure(&text, fit.size);
+                        x += rf.measure(&text, fit.size) * sx;
                     }
                 }
                 reports.push(FitReport {
@@ -398,13 +466,50 @@ impl PdfEngine {
                     overflow_pt: fit.overflow,
                     missing_glyphs: face.missing_glyphs(&target),
                     font: face.key.clone(),
+                    hscale: sx,
                 });
             }
             // Colour changes after the last insertion are only written on regeneration.
             page.regenerate_content()?;
         }
         let out = pdf.save_to_bytes()?;
+        // Title, bookmarks, annotations, /Lang, producer.
+        let texts = meta_targets(doc);
+        let out = match meta::apply(&out, &texts, &lang_tag(&doc.tgt_lang)) {
+            Ok(b) => b,
+            Err(_) => out, // never fail the assembly because of metadata
+        };
         Ok((out, reports))
+    }
+}
+
+/// Translated plain text of the `Meta` part, by locator.
+pub fn meta_targets(doc: &Document) -> Vec<(String, String)> {
+    doc.parts
+        .iter()
+        .filter(|p| p.kind == PartKind::Meta)
+        .flat_map(|p| p.blocks.iter())
+        .filter(|b| b.translate == Translate::Yes && b.segments.iter().any(|s| s.target.is_some()))
+        .map(|b| {
+            let mut m = b.target();
+            if doc.quote_policy.name != "preserve" {
+                let q = &doc.quote_policy;
+                m = seg::apply_quotes(&m, q.open, q.close, q.inner_open, q.inner_close, q.apostrophe);
+            }
+            (b.locator.clone(), seg::plain_text(&m))
+        })
+        .collect()
+}
+
+/// BCP 47 tag with region for the common targets (`uk` → `uk-UA`).
+pub fn lang_tag(l: &str) -> String {
+    match l.split(['-', '_']).next().unwrap_or(l) {
+        "uk" => "uk-UA".into(),
+        "en" => "en-GB".into(),
+        "de" => "de-DE".into(),
+        "pl" => "pl-PL".into(),
+        "fr" => "fr-FR".into(),
+        _ => l.into(),
     }
 }
 
@@ -499,6 +604,90 @@ pub struct FitReport {
     pub overflow_pt: f32,
     pub missing_glyphs: Vec<char>,
     pub font: String,
+    /// Horizontal scaling applied (1.0 = none).
+    #[serde(default = "one")]
+    pub hscale: f32,
+}
+
+fn one() -> f32 {
+    1.0
+}
+
+/// Fit every translated block of the document (layer 12), then:
+/// * uniform size per style: blocks sharing a style use the smallest size any of them needed
+///   (never more than 10 % below the original), so body text doesn't jump between sizes;
+/// * horizontal scaling ≥ 90 % for single lines that still overflow at the minimum size.
+fn plan_fits(doc: &Document, fonts: &FontSet) -> HashMap<String, (layout::Fit, f32)> {
+    struct Job<'a> {
+        b: &'a Block,
+        face: &'a fonts::Face,
+        text: String,
+        bbox: [f32; 4],
+        free: [f32; 4],
+        size0: f32,
+        pitch: f32,
+        style: String,
+    }
+    let mut jobs = vec![];
+    for part in doc.parts.iter().filter(|p| p.kind == PartKind::Page) {
+        let h = part.height.unwrap_or(842.0);
+        for b in part.blocks.iter().filter(|b| b.translate == Translate::Yes && b.segments.iter().any(|s| s.target.is_some())) {
+            let st = b.style.as_deref().and_then(|s| doc.style(s)).cloned().unwrap_or_default();
+            let mut markup = b.target();
+            if doc.quote_policy.name != "preserve" {
+                let q = &doc.quote_policy;
+                markup = seg::apply_quotes(&markup, q.open, q.close, q.inner_open, q.inner_close, q.apostrophe);
+            }
+            let text: String = styled_chars(&markup, &b.tags, (st.bold, st.italic)).iter().map(|c| c.0).collect();
+            let size0 = st.size_pt.unwrap_or(10.0);
+            jobs.push(Job {
+                b,
+                face: fonts.pick(&st),
+                text,
+                bbox: b.bbox.unwrap_or([0.0, 0.0, 100.0, 100.0]),
+                free: layout::free_box(part, b, part.width.unwrap_or(595.0), h),
+                size0,
+                pitch: layout::line_pitch(&b.lines).unwrap_or(size0 * 1.2),
+                style: b.style.clone().unwrap_or_default(),
+            });
+        }
+    }
+    let fit = |j: &Job, size: f32, min_ratio: f32| layout::fit_with_free(j.face, &j.text, &j.bbox, &j.free, j.b.lines.len(), size, j.pitch / size, min_ratio);
+    let mut out: HashMap<String, (layout::Fit, f32)> = jobs.iter().map(|j| (j.b.id.clone(), (fit(j, j.size0, 0.85), 1.0))).collect();
+    // uniform size per style
+    let mut group_min: HashMap<&str, (f32, usize)> = HashMap::new();
+    // (body text only: headings and labels keep their own size)
+    for j in jobs.iter().filter(|j| j.b.lines.len() >= 2) {
+        let f = &out[&j.b.id].0;
+        let e = group_min.entry(j.style.as_str()).or_insert((f32::MAX, 0));
+        e.0 = e.0.min(f.size.max(j.size0 * 0.9));
+        e.1 += 1;
+    }
+    for j in jobs.iter().filter(|j| j.b.lines.len() >= 2) {
+        let (target, n) = group_min[j.style.as_str()];
+        let cur = out[&j.b.id].0.size;
+        if n > 1 && target < cur - 0.05 {
+            let f = fit(j, target, 1.0);
+            if f.overflow <= 0.0 {
+                out.insert(j.b.id.clone(), (f, 1.0));
+            }
+        }
+    }
+    // horizontal scaling for single lines that still overflow
+    for j in &jobs {
+        let (f, _) = out[&j.b.id].clone();
+        if f.overflow > 0.0 && f.lines.len() == 1 {
+            let need = j.face.measure(&f.lines[0], f.size);
+            let avail = (j.free[2] - j.free[0]).max(j.bbox[2] - j.bbox[0]);
+            let sx = (avail / need).clamp(0.9, 1.0);
+            if need * sx <= avail + 0.5 {
+                let mut f2 = f;
+                f2.overflow = 0.0;
+                out.insert(j.b.id.clone(), (f2, sx));
+            }
+        }
+    }
+    out
 }
 
 // ----------------------------------------------------------------------------------------

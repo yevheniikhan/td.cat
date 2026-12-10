@@ -75,6 +75,8 @@ pub enum PartKind {
     Slide,
     /// PPTX speaker notes.
     Notes,
+    /// PDF document-level text: title, bookmarks (outline), annotation contents.
+    Meta,
 }
 
 /// Block classification.

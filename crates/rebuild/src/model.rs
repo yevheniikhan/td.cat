@@ -372,7 +372,7 @@ pub fn build_model(doc: &Document, engine: Option<&PdfEngine>, figure_source: Op
 
     let mut cur_table: Option<(usize, u32)> = None;
     for (pi, part) in doc.parts.iter().enumerate() {
-        if matches!(part.kind, PartKind::Header | PartKind::Footer | PartKind::Comments) {
+        if matches!(part.kind, PartKind::Header | PartKind::Footer | PartKind::Comments | PartKind::Meta) {
             continue;
         }
         let w = part.width.unwrap_or(pw);
@@ -498,7 +498,8 @@ pub fn build_model(doc: &Document, engine: Option<&PdfEngine>, figure_source: Op
     }
     // Two-column documents: most pages have blocks on both halves.
     let mut two_col_pages = 0;
-    for part in &doc.parts {
+    let n_pages = doc.parts.iter().filter(|p| p.kind == PartKind::Page).count();
+    for part in doc.parts.iter().filter(|p| p.kind == PartKind::Page) {
         let w = part.width.unwrap_or(pw);
         let l = part.blocks.iter().filter(|b| b.bbox.map_or(false, |bb| bb[2] < w * 0.55 && b.lines.len() >= 3)).count();
         let r = part.blocks.iter().filter(|b| b.bbox.map_or(false, |bb| bb[0] > w * 0.45 && b.lines.len() >= 3)).count();
@@ -506,9 +507,17 @@ pub fn build_model(doc: &Document, engine: Option<&PdfEngine>, figure_source: Op
             two_col_pages += 1;
         }
     }
-    let columns = if doc.kind == DocKind::Pdf && two_col_pages * 2 > doc.parts.len() && doc.parts.len() > 1 { 2 } else { 1 };
+    let columns = if doc.kind == DocKind::Pdf && two_col_pages * 2 > n_pages && n_pages > 1 { 2 } else { 1 };
+    let title = doc
+        .parts
+        .iter()
+        .filter(|p| p.kind == PartKind::Meta)
+        .flat_map(|p| p.blocks.iter())
+        .find(|b| b.locator == "title")
+        .map(|b| block_rich(doc, b).plain())
+        .unwrap_or_else(|| doc.src.clone());
     Ok(Model {
-        title: doc.src.clone(),
+        title,
         lang: doc.tgt_lang.clone(),
         page_w: pw,
         page_h: ph,

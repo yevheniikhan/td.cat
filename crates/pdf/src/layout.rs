@@ -57,7 +57,45 @@ pub fn detect_alignment(lines: &[Line], bbox: &[f32; 4]) -> Align {
     }
 }
 
-/// Greedy word wrap with measured widths; over-long words are broken by characters.
+static HYPHEN_LANG: std::sync::RwLock<Option<hypher::Lang>> = std::sync::RwLock::new(None);
+
+/// Language whose hyphenation patterns the word wrapper uses (`None` = no hyphenation).
+pub fn set_hyphenation(lang: &str) {
+    let code = lang.split(['-', '_']).next().unwrap_or("").as_bytes();
+    let l = if code.len() == 2 { hypher::Lang::from_iso([code[0], code[1]]) } else { None };
+    if let Ok(mut g) = HYPHEN_LANG.write() {
+        *g = l;
+    }
+}
+
+/// Try to put the head of `word` (+ hyphen) into `room` pt; returns (head-, tail).
+fn hyphen_split(face: &Face, word: &str, room: f32, size: f32) -> Option<(String, String)> {
+    let lang = (*HYPHEN_LANG.read().ok()?)?;
+    let letters = word.chars().filter(|c| c.is_alphabetic()).count();
+    if letters < 6 || word.chars().any(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    // keep ≥ 2 letters on each side (Ukrainian typographic rule)
+    let syl: Vec<&str> = hypher::hyphenate_bounded(word, lang, 2, 2).collect();
+    if syl.len() < 2 {
+        return None;
+    }
+    let mut best = None;
+    let mut head = String::new();
+    for (i, sy) in syl.iter().enumerate().take(syl.len() - 1) {
+        head.push_str(sy);
+        let cand = format!("{head}-");
+        if face.measure(&cand, size) <= room {
+            best = Some((cand, syl[i + 1..].concat()));
+        } else {
+            break;
+        }
+    }
+    best
+}
+
+/// Greedy word wrap with measured widths; words are hyphenated by the patterns of the
+/// language set with [`set_hyphenation`]; over-long words are broken by characters.
 pub fn wrap(face: &Face, text: &str, width: f32, size: f32) -> Vec<String> {
     let mut lines = vec![];
     for para in text.split('\n') {
@@ -68,9 +106,18 @@ pub fn wrap(face: &Face, text: &str, width: f32, size: f32) -> Vec<String> {
                 cur = cand;
                 continue;
             }
+            let mut word = word.to_string();
             if !cur.is_empty() {
+                let room = width - face.measure(&format!("{cur} "), size);
+                if room > size * 2.0 {
+                    if let Some((head, tail)) = hyphen_split(face, &word, room, size) {
+                        cur = format!("{cur} {head}");
+                        word = tail;
+                    }
+                }
                 lines.push(std::mem::take(&mut cur));
             }
+            let word = word.as_str();
             if face.measure(word, size) <= width {
                 cur = word.to_string();
             } else {

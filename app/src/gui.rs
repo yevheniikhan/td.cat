@@ -1146,7 +1146,7 @@ impl TdApp {
 
     fn preview(&mut self, ui: &mut egui::Ui) {
         let Some(p) = &self.project else { return };
-        let n_pages = p.doc.parts.len();
+        let n_pages = p.doc.parts.iter().filter(|p| p.kind == PartKind::Page).count();
         let Some(engine) = self.engine.clone() else { return };
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 0.0;

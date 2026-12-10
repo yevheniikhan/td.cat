@@ -203,6 +203,16 @@ pub fn check(doc: &Document, layout: &[LayoutInfo], glossary: &[(String, String)
             }
         }
     }
+    if doc.meta.get("pdf:signed").map_or(false, |v| v == "true") {
+        issues.push(Issue {
+            gate: "signature".into(),
+            severity: Severity::Warning,
+            part: String::new(),
+            block: String::new(),
+            segment: None,
+            message: "the source PDF is digitally signed: the translated file carries no valid signature (re-sign it if needed)".into(),
+        });
+    }
     for l in layout {
         let block = l.block.clone();
         let part = format!("page:{}", l.page);

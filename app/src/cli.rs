@@ -95,7 +95,7 @@ enum Cmd {
     /// Export for CAT tools (after TM pre-translation)
     Export {
         file: PathBuf,
-        /// xliff2 | sdlxliff | bilingual-docx | ir-xml | ir-json
+        /// xliff2 | xliff12 (memoQ, Phrase, OmegaT) | sdlxliff | bilingual-docx | ir-xml | ir-json
         #[arg(short, long, default_value = "xliff2")]
         format: String,
         #[arg(short, long)]
@@ -153,6 +153,20 @@ enum Cmd {
         #[arg(short, long)]
         out: PathBuf,
     },
+    /// Version history of a document: commits (content-addressed), Merkle roots, branches
+    History { file: PathBuf },
+    /// Segment-level diff between two commits (JSON Patch)
+    Diff { from: String, to: String },
+    /// Roll back: assemble the document from a stored commit (optionally mark a branch)
+    Checkout {
+        file: PathBuf,
+        commit: String,
+        #[arg(short, long)]
+        out: Option<PathBuf>,
+        /// Also point this branch at the commit
+        #[arg(long)]
+        branch: Option<String>,
+    },
     /// Audit log: verify the hash chain or show recent events
     Audit {
         #[arg(long)]
@@ -192,6 +206,14 @@ enum TmCmd {
         threshold: u8,
     },
     Stats,
+    /// Concordance: TM units whose source or target contains a phrase
+    Concordance {
+        query: String,
+        #[arg(long, default_value = "en")]
+        from: String,
+        #[arg(long, default_value = "uk")]
+        to: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -233,6 +255,12 @@ enum GlossaryCmd {
         #[arg(value_delimiter = ',')]
         ids: Vec<i64>,
     },
+    /// Upload a glossary to DeepL (creates a DeepL glossary; prints its id for --deepl-glossary)
+    PushDeepl {
+        id: i64,
+    },
+    /// DeepL: supported source/target languages and glossary language pairs
+    DeeplLanguages,
     ExportTbx {
         id: i64,
         out: PathBuf,
@@ -410,7 +438,9 @@ fn run(cli: Cli) -> Result<()> {
                 "translate",
                 &serde_json::json!({"provider": prov.name(), "output": asm.path, "commit": commit}),
             )?;
-            let r = core::run_qa(&p, &asm.layout, &terms, &settings);
+            let mut r = core::run_qa(&p, &asm.layout, &terms, &settings);
+            let (extra, soft) = core::verify_output(&p, &asm.path, e.as_ref());
+            r.merge(extra, soft);
             println!("output: {}", asm.path.display());
             println!(
                 "QA: {} ({} errors, {} warnings)  gates: {}",
@@ -482,6 +512,7 @@ fn run(cli: Cli) -> Result<()> {
             p.commit(&store, &format!("export {format}"))?;
             let ext = match format.as_str() {
                 "sdlxliff" => "sdlxliff",
+                "xliff12" | "mqxliff" => "xliff",
                 "bilingual-docx" | "docx" => "bilingual.docx",
                 "ir-xml" => "ir.xml",
                 "ir-json" => "ir.json",
@@ -506,12 +537,19 @@ fn run(cli: Cli) -> Result<()> {
             }
             let asm = core::assemble(&p, out.as_deref(), e.as_ref(), &settings)?;
             p.commit(&store, "import CAT")?;
-            let qa = core::run_qa(&p, &asm.layout, &[], &settings);
+            let mut qa = core::run_qa(&p, &asm.layout, &[], &settings);
+            let (extra, soft) = core::verify_output(&p, &asm.path, e.as_ref());
+            qa.merge(extra, soft);
             println!("output: {}\nQA: {}", asm.path.display(), qa.status);
         }
         Cmd::Tm { cmd } => {
             let store = Store::open(&Store::default_path())?;
             match cmd {
+                TmCmd::Concordance { query, from, to } => {
+                    for (src, tgt, at) in store.concordance(&query, &from, &to, 50)? {
+                        println!("{at}\n  {}\n  {}", tdcat_segment::plain_text(&src), tdcat_segment::plain_text(&tgt));
+                    }
+                }
                 TmCmd::Import { tmx, from, to } => println!("imported {} new units", core::import_tmx(&store, &tmx, &from, &to)?),
                 TmCmd::Export { tmx, from, to } => println!("exported {} units", core::export_tmx(&store, &tmx, &from, &to)?),
                 TmCmd::Lookup { text, from, to, threshold } => {
@@ -546,7 +584,35 @@ fn run(cli: Cli) -> Result<()> {
                     };
                     println!("{}", store.create_glossary(&name, cat, &kind, &from, &to, "cli")?);
                 }
-                GlossaryCmd::Import { id, file } => println!("{} terms", store.import_csv(id, &std::fs::read_to_string(file)?, "cli")?),
+                GlossaryCmd::Import { id, file } => {
+                    let text = std::fs::read_to_string(&file)?;
+                    let n = if text.contains("<martif") || text.contains("<tbx") || file.extension().map_or(false, |e| e.eq_ignore_ascii_case("tbx")) {
+                        let g = store.glossaries()?.into_iter().find(|g| g.id == id).ok_or_else(|| anyhow::anyhow!("glossary {id} not found"))?;
+                        let pairs = tdcat_core::cat::import_tbx(&text, &g.src_lang, &g.tgt_lang)?;
+                        for (s, t) in &pairs {
+                            store.upsert_term(id, s, t, "verified", None, None, s == t, "cli")?;
+                        }
+                        pairs.len()
+                    } else {
+                        store.import_csv(id, &text, "cli")?
+                    };
+                    println!("{n} terms");
+                }
+                GlossaryCmd::PushDeepl { id } => {
+                    let g = store.glossaries()?.into_iter().find(|g| g.id == id).ok_or_else(|| anyhow::anyhow!("glossary {id} not found"))?;
+                    let pairs: Vec<(String, String)> = store.terms(id)?.into_iter().filter(|t| !t.dnt).map(|t| (t.src, t.tgt)).collect();
+                    let mut pc = settings.provider.clone();
+                    pc.kind = "deepl".into();
+                    let d = tdcat_providers::DeepL::new(&pc)?;
+                    let gid = d.create_glossary(&format!("td.cat {}", g.name), &g.src_lang, &g.tgt_lang, &pairs)?;
+                    println!("DeepL glossary {gid} ({} entries); use: --deepl-glossary {gid}", pairs.len());
+                }
+                GlossaryCmd::DeeplLanguages => {
+                    let mut pc = settings.provider.clone();
+                    pc.kind = "deepl".into();
+                    let (src, tgt, pairs) = tdcat_providers::DeepL::new(&pc)?.languages()?;
+                    println!("source: {}\ntarget: {}\nglossary pairs: {}", src.join(", "), tgt.join(", "), pairs.join(" "));
+                }
                 GlossaryCmd::Add { id, src, tgt, status, url } => {
                     store.upsert_term(id, &src, &tgt, &status, url.as_deref(), None, src == tgt, "cli")?;
                 }
@@ -585,6 +651,51 @@ fn run(cli: Cli) -> Result<()> {
             let img = e.render_page(&std::fs::read(&file)?, page, width)?;
             img.save(&out)?;
             println!("{}", out.display());
+        }
+        Cmd::History { file } => {
+            let store = Store::open(&Store::default_path())?;
+            let sha = sha256_hex(&std::fs::read(&file)?);
+            let branches = store.branches(&sha)?;
+            for c in store.log(&sha)? {
+                let doc = store.load_commit(&c.id)?;
+                let st = doc.stats();
+                let tags: Vec<&str> = branches.iter().filter(|(_, h)| *h == c.id).map(|(n, _)| n.as_str()).collect();
+                println!(
+                    "{}  {}  parent {}  merkle {}  {}/{} translated  {}{}",
+                    &c.id[..12],
+                    c.created_at,
+                    c.parent.as_deref().map(|p| &p[..12.min(p.len())]).unwrap_or("-"),
+                    &tdcat_ir::merkle_root(&doc)[..12],
+                    st.translated,
+                    st.translatable,
+                    c.message,
+                    if tags.is_empty() { String::new() } else { format!("  [{}]", tags.join(", ")) }
+                );
+            }
+        }
+        Cmd::Diff { from, to } => {
+            let store = Store::open(&Store::default_path())?;
+            let (a, b) = (store.load_commit(&from)?, store.load_commit(&to)?);
+            println!("{}", serde_json::to_string_pretty(&tdcat_ir::diff(&a, &b))?);
+        }
+        Cmd::Checkout { file, commit, out, branch } => {
+            let e = engine(cli.pdfium.as_deref(), &settings);
+            let store = Store::open(&Store::default_path())?;
+            let doc = store.load_commit(&commit)?;
+            let original = std::fs::read(&file)?;
+            if sha256_hex(&original) != doc.sha256 {
+                anyhow::bail!("{} is not the source of commit {commit}", file.display());
+            }
+            let p = Project { path: file.clone(), original, doc, head: Some(commit.clone()) };
+            let asm = core::assemble(&p, out.as_deref(), e.as_ref(), &settings)?;
+            if let Some(b) = branch {
+                store.set_branch(
+                    &b,
+                    &p.doc.sha256,
+                    &store.log(&p.doc.sha256)?.into_iter().find(|c| c.id.starts_with(&commit)).map(|c| c.id).unwrap_or(commit),
+                )?;
+            }
+            println!("{}", asm.path.display());
         }
         Cmd::Audit { verify, last } => {
             let store = Store::open(&Store::default_path())?;

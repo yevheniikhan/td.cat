@@ -57,6 +57,16 @@ pub struct Report {
 }
 
 impl Report {
+    /// Add issues from output verification (re-parse, pixel checks) and recompute gates.
+    pub fn merge(&mut self, extra: Vec<Issue>, soft: BTreeMap<String, serde_json::Value>) {
+        self.issues.extend(extra);
+        self.soft.extend(soft);
+        for g in HARD_GATES {
+            let fail = self.issues.iter().any(|i| i.gate == *g && i.severity == Severity::Error);
+            self.gates.insert(g.to_string(), if fail { "FAIL" } else { "PASS" }.to_string());
+        }
+        self.status = if self.gates.values().any(|v| v == "FAIL") { "FAIL" } else { "PASS" }.into();
+    }
     pub fn passed(&self) -> bool {
         self.status == "PASS"
     }
@@ -68,7 +78,7 @@ impl Report {
     }
 }
 
-pub const HARD_GATES: &[&str] = &["tags", "locked_blocks", "quotes", "empty", "positions", "glyphs"];
+pub const HARD_GATES: &[&str] = &["tags", "locked_blocks", "quotes", "empty", "positions", "glyphs", "reparse", "locked_pixels"];
 
 static NUM: Lazy<Regex> = Lazy::new(|| Regex::new(r"\d+(?:[.,]\d+)*").unwrap());
 static SPACE_BEFORE_PUNCT: Lazy<Regex> = Lazy::new(|| Regex::new(r"[^\s]\s+[,.;:!?](?:\s|$)").unwrap());

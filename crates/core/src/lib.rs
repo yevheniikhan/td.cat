@@ -604,6 +604,147 @@ pub fn run_qa(p: &Project, layout: &[qa::LayoutInfo], glossary: &[(String, Strin
     qa::check(&p.doc, layout, glossary, manifest)
 }
 
+/// SSIM of two equally sized greyscale images (8×8 windows, standard constants).
+pub fn ssim(a: &image::GrayImage, b: &image::GrayImage) -> f32 {
+    let (w, h) = a.dimensions();
+    if (w, h) != b.dimensions() || w < 8 || h < 8 {
+        return 1.0;
+    }
+    let (c1, c2) = ((0.01f64 * 255.0).powi(2), (0.03f64 * 255.0).powi(2));
+    let mut total = 0.0;
+    let mut n = 0;
+    for y in (0..h - 7).step_by(4) {
+        for x in (0..w - 7).step_by(4) {
+            let (mut sa, mut sb, mut saa, mut sbb, mut sab) = (0.0, 0.0, 0.0, 0.0, 0.0);
+            for dy in 0..8 {
+                for dx in 0..8 {
+                    let va = a.get_pixel(x + dx, y + dy)[0] as f64;
+                    let vb = b.get_pixel(x + dx, y + dy)[0] as f64;
+                    sa += va;
+                    sb += vb;
+                    saa += va * va;
+                    sbb += vb * vb;
+                    sab += va * vb;
+                }
+            }
+            let (ma, mb) = (sa / 64.0, sb / 64.0);
+            let (va, vb, cov) = (saa / 64.0 - ma * ma, sbb / 64.0 - mb * mb, sab / 64.0 - ma * mb);
+            total += ((2.0 * ma * mb + c1) * (2.0 * cov + c2)) / ((ma * ma + mb * mb + c1) * (va + vb + c2));
+            n += 1;
+        }
+    }
+    if n == 0 {
+        1.0
+    } else {
+        (total / n as f64) as f32
+    }
+}
+
+/// Verify the assembled file (concept, layer 14): re-parse it (structure must survive),
+/// compare locked blocks pixel by pixel and non-text regions by SSIM (PDF).
+pub fn verify_output(p: &Project, out: &Path, engine: Option<&pdf::PdfEngine>) -> (Vec<qa::Issue>, BTreeMap<String, serde_json::Value>) {
+    let mut issues = vec![];
+    let mut soft = BTreeMap::new();
+    let issue = |gate: &str, sev: qa::Severity, part: &str, block: &str, msg: String| qa::Issue {
+        gate: gate.into(),
+        severity: sev,
+        part: part.into(),
+        block: block.into(),
+        segment: None,
+        message: msg,
+    };
+    let Ok(bytes) = std::fs::read(out) else {
+        issues.push(issue("reparse", qa::Severity::Error, "", "", format!("cannot read {}", out.display())));
+        return (issues, soft);
+    };
+    match p.doc.kind {
+        DocKind::Docx | DocKind::Pptx => match ooxml::parse(&bytes, "out", p.doc.kind) {
+            Ok(d2) => {
+                if d2.parts.len() != p.doc.parts.len() {
+                    issues.push(issue("reparse", qa::Severity::Error, "", "", format!("parts {} → {}", p.doc.parts.len(), d2.parts.len())));
+                }
+                for (a, b) in p.doc.parts.iter().zip(d2.parts.iter()) {
+                    if a.blocks.len() != b.blocks.len() {
+                        issues.push(issue("reparse", qa::Severity::Warning, &a.name, "", format!("blocks {} → {}", a.blocks.len(), b.blocks.len())));
+                    }
+                }
+                soft.insert("reparse_blocks".into(), serde_json::json!(d2.blocks().count()));
+            }
+            Err(e) => issues.push(issue("reparse", qa::Severity::Error, "", "", format!("output does not re-open: {e}"))),
+        },
+        DocKind::Pdf => {
+            let Some(e) = engine else { return (issues, soft) };
+            if p.doc.mode == Mode::A {
+                if let Err(err) = e.parse(&bytes, "out.pdf") {
+                    issues.push(issue("reparse", qa::Severity::Error, "", "", format!("output does not re-open: {err}")));
+                }
+                return (issues, soft);
+            }
+            let dpi = 50.0;
+            let mut min_ssim: f32 = 1.0;
+            for part in p.doc.parts.iter().filter(|x| x.kind == PartKind::Page) {
+                let pno: usize = part.name.trim_start_matches("page:").parse().unwrap_or(0);
+                let (w, h) = (part.width.unwrap_or(595.0), part.height.unwrap_or(842.0));
+                let (Ok(a), Ok(b)) = (e.render_region(&p.original, pno, [0.0, 0.0, w, h], dpi), e.render_region(&bytes, pno, [0.0, 0.0, w, h], dpi)) else {
+                    issues.push(issue("reparse", qa::Severity::Error, &part.name, "", "page does not render".into()));
+                    continue;
+                };
+                let k = dpi / 72.0;
+                let crop = |img: &image::RgbaImage, r: [f32; 4]| {
+                    let x = (r[0] * k).max(0.0) as u32;
+                    let y = (r[1] * k).max(0.0) as u32;
+                    let cw = ((r[2] - r[0]) * k).max(1.0) as u32;
+                    let ch = ((r[3] - r[1]) * k).max(1.0) as u32;
+                    image::imageops::crop_imm(
+                        img,
+                        x.min(img.width() - 1),
+                        y.min(img.height() - 1),
+                        cw.min(img.width() - x.min(img.width() - 1)),
+                        ch.min(img.height() - y.min(img.height() - 1)),
+                    )
+                    .to_image()
+                };
+                // locked blocks must be pixel-identical
+                for blk in part.blocks.iter().filter(|b| b.translate == Translate::No) {
+                    let Some(r) = blk.bbox else { continue };
+                    let (ca, cb) = (crop(&a, r), crop(&b, r));
+                    let diff: u64 =
+                        ca.pixels().zip(cb.pixels()).map(|(x, y)| (0..3).map(|c| (x[c] as i32 - y[c] as i32).unsigned_abs() as u64).sum::<u64>()).sum();
+                    let mean = diff as f32 / (ca.pixels().len().max(1) * 3) as f32;
+                    if mean > 2.0 {
+                        issues.push(issue(
+                            "locked_pixels",
+                            qa::Severity::Error,
+                            &part.name,
+                            &blk.id,
+                            format!("locked block changed (mean pixel difference {mean:.1})"),
+                        ));
+                    }
+                }
+                // graphics (non-text) should look the same: SSIM ≥ 0.9
+                for g in part.graphics.iter().filter(|g| (g[2] - g[0]) * (g[3] - g[1]) > 400.0) {
+                    let overlaps_text = part
+                        .blocks
+                        .iter()
+                        .filter(|b| b.translate == Translate::Yes)
+                        .filter_map(|b| b.bbox)
+                        .any(|t| t[0] < g[2] && t[2] > g[0] && t[1] < g[3] && t[3] > g[1]);
+                    if overlaps_text {
+                        continue; // translated labels inside are expected to differ
+                    }
+                    let s = ssim(&image::DynamicImage::ImageRgba8(crop(&a, *g)).to_luma8(), &image::DynamicImage::ImageRgba8(crop(&b, *g)).to_luma8());
+                    min_ssim = min_ssim.min(s);
+                    if s < 0.9 {
+                        issues.push(issue("graphics", qa::Severity::Warning, &part.name, "", format!("graphic region changed (SSIM {s:.2})")));
+                    }
+                }
+            }
+            soft.insert("min_ssim_graphics".into(), serde_json::json!(min_ssim));
+        }
+    }
+    (issues, soft)
+}
+
 /// Merged glossary for the current settings (priority order = settings order).
 pub fn glossary_terms(store: &Store, settings: &Settings) -> Result<(Vec<(String, String)>, Vec<store::Conflict>)> {
     if settings.glossaries.is_empty() {
@@ -627,13 +768,14 @@ pub fn export_cat(p: &Project, fmt: &str, out: &Path) -> Result<()> {
     let s = match fmt {
         "xliff" | "xliff2" | "xlf" => cat::export_xliff2(&p.doc),
         "sdlxliff" => cat::export_sdlxliff(&p.doc, true),
+        "xliff12" | "mqxliff" => cat::export_xliff12(&p.doc),
         "bilingual-docx" | "docx" => {
             std::fs::write(out, ooxml::bilingual_docx(&p.doc)?)?;
             return Ok(());
         }
         "ir-xml" => tdcat_ir::xml::to_xml(&p.doc),
         "ir-json" => p.doc.to_json_pretty(),
-        other => bail!("unknown export format {other} (xliff2, sdlxliff, bilingual-docx, ir-xml, ir-json)"),
+        other => bail!("unknown export format {other} (xliff2, xliff12, sdlxliff, bilingual-docx, ir-xml, ir-json)"),
     };
     std::fs::write(out, s)?;
     Ok(())
@@ -644,6 +786,8 @@ pub fn import_cat(p: &mut Project, path: &Path) -> Result<cat::ImportReport> {
     let xml = std::fs::read_to_string(path)?;
     if xml.contains("sdl.com/FileTypes/SdlXliff") {
         cat::import_sdlxliff(&mut p.doc, &xml)
+    } else if xml.contains("<trans-unit") {
+        cat::import_xliff12(&mut p.doc, &xml)
     } else {
         cat::import_xliff2(&mut p.doc, &xml)
     }

@@ -372,7 +372,10 @@ pub fn build_model(doc: &Document, engine: Option<&PdfEngine>, figure_source: Op
 
     let mut table_at: std::collections::HashMap<(usize, u32), usize> = Default::default();
     for (pi, part) in doc.parts.iter().enumerate() {
-        if matches!(part.kind, PartKind::Header | PartKind::Footer | PartKind::Comments | PartKind::Meta) {
+        if matches!(part.kind, PartKind::Header | PartKind::Footer | PartKind::Comments | PartKind::Meta | PartKind::Notes)
+            || part.name.contains("/charts/")
+            || part.name.contains("/diagrams/")
+        {
             continue;
         }
         let w = part.width.unwrap_or(pw);
@@ -396,7 +399,7 @@ pub fn build_model(doc: &Document, engine: Option<&PdfEngine>, figure_source: Op
         let (figs, rules) = if doc.kind == DocKind::Pdf { figure_regions(&part_ng, w, h) } else { (vec![], vec![]) };
         let mut flows: Vec<Flow> = vec![];
         for (bi, b) in part.blocks.iter().enumerate() {
-            if matches!(b.kind, BlockKind::PageHeader | BlockKind::PageFooter | BlockKind::PageNumber) {
+            if matches!(b.kind, BlockKind::PageHeader | BlockKind::PageFooter | BlockKind::PageNumber) || b.locator.starts_with("alt:") {
                 continue;
             }
             if let Some(bb) = b.bbox {

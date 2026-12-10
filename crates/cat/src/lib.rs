@@ -142,6 +142,110 @@ pub fn import_xliff2(doc: &mut Document, xml: &str) -> Result<ImportReport> {
     Ok(rep)
 }
 
+/// XLIFF 1.2 (memoQ, Phrase, Wordfast, OmegaT; one `<trans-unit>` per segment, inline `<g>`/`<x>`).
+pub fn export_xliff12(doc: &Document) -> String {
+    let mut s = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<xliff version=\"1.2\" xmlns=\"urn:oasis:names:tc:xliff:document:1.2\">\n<file original=\"{}\" source-language=\"{}\" target-language=\"{}\" datatype=\"plaintext\" tool-id=\"td.cat\">\n<header><tool tool-id=\"td.cat\" tool-name=\"td.cat\"/></header>\n<body>\n",
+        esc_attr(&doc.src),
+        bcp47(&doc.src_lang),
+        bcp47(&doc.tgt_lang)
+    );
+    for part in &doc.parts {
+        s.push_str(&format!("<group id=\"{}\" resname=\"{}\">\n", esc_attr(&part.name), esc_attr(&part.name)));
+        for b in part.blocks.iter().filter(|b| b.translate == Translate::Yes) {
+            for sg in b.segments.iter().filter(|s| !s.locked) {
+                let state = match sg.status {
+                    SegStatus::NotTranslated => "new",
+                    SegStatus::Translated => "translated",
+                    SegStatus::Reviewed => "signed-off",
+                    SegStatus::Approved => "final",
+                    SegStatus::Rejected => "needs-translation",
+                };
+                let tgt = sg.target.as_deref().map(|t| format!("\n  <target state=\"{state}\">{t}</target>")).unwrap_or_default();
+                s.push_str(&format!(
+                    "<trans-unit id=\"{}\" resname=\"{}\"><source>{}</source>{tgt}\n  <note from=\"td.cat\">{:?}{}</note></trans-unit>\n",
+                    esc_attr(&sg.id),
+                    esc_attr(&b.id),
+                    sg.source,
+                    b.kind,
+                    b.why.as_ref().map(|w| format!(": {}", seg::escape(w))).unwrap_or_default()
+                ));
+            }
+        }
+        s.push_str("</group>\n");
+    }
+    s.push_str("</body>\n</file>\n</xliff>\n");
+    s
+}
+
+/// Import XLIFF 1.2 / memoQ MQXLIFF targets (`mq:status` or `state` decides the status).
+pub fn import_xliff12(doc: &mut Document, xml: &str) -> Result<ImportReport> {
+    let nodes = dom::parse(xml).context("parsing XLIFF 1.2")?;
+    let mut units = vec![];
+    walk_elems(&nodes, "trans-unit", &mut units);
+    let mut rep = ImportReport::default();
+    for u in units {
+        let id = u.attr("id").unwrap_or_default();
+        let Some(t) = u.elems().find(|c| c.local() == "target") else { continue };
+        let mut markup = String::new();
+        // memoQ wraps segments in <mrk mtype="seg">; inline_from_nodes descends into mrk
+        inline_from_nodes(&t.children, &|i: &str| i.to_string(), &mut markup);
+        let mq = u.attr("mq:status").unwrap_or_default();
+        let st = match mq.as_str() {
+            "ManuallyConfirmed" | "Confirmed" => Some(SegStatus::Translated),
+            "Reviewer1Confirmed" => Some(SegStatus::Reviewed),
+            "Reviewer2Confirmed" | "Proofread" => Some(SegStatus::Approved),
+            "Rejected" => Some(SegStatus::Rejected),
+            "PartiallyEdited" | "Edited" | "Pretranslated" => Some(SegStatus::Translated),
+            _ => match t.attr("state").unwrap_or_default().as_str() {
+                "final" => Some(SegStatus::Approved),
+                "signed-off" => Some(SegStatus::Reviewed),
+                "translated" => Some(SegStatus::Translated),
+                "needs-review-translation" | "needs-adaptation" | "needs-l10n" => Some(SegStatus::Translated),
+                _ => None,
+            },
+        };
+        apply_target(doc, &id, markup, st, &mut rep);
+    }
+    Ok(rep)
+}
+
+/// TBX (TBX-Basic / MultiTerm / memoQ export) → `(source term, target term)` pairs.
+pub fn import_tbx(xml: &str, src_lang: &str, tgt_lang: &str) -> Result<Vec<(String, String)>> {
+    let nodes = dom::parse(xml).context("parsing TBX")?;
+    let mut entries = vec![];
+    walk_elems(&nodes, "termEntry", &mut entries);
+    if entries.is_empty() {
+        walk_elems(&nodes, "conceptEntry", &mut entries); // TBX v3
+    }
+    let pref = |l: &str| l.split(['-', '_']).next().unwrap_or("").to_lowercase();
+    let mut out = vec![];
+    for e in entries {
+        let mut langs = vec![];
+        walk_elems(&e.children, "langSet", &mut langs);
+        walk_elems(&e.children, "langSec", &mut langs);
+        let mut terms: Vec<(String, String)> = vec![];
+        for l in langs {
+            let lang = l.attr("xml:lang").or_else(|| l.attr("lang")).unwrap_or_default();
+            let mut ts = vec![];
+            walk_elems(&l.children, "term", &mut ts);
+            if let Some(t) = ts.first() {
+                let mut text = String::new();
+                inline_from_nodes(&t.children, &|i: &str| i.to_string(), &mut text);
+                terms.push((pref(&lang), seg::unescape(&seg::plain_text(&text)).trim().to_string()));
+            }
+        }
+        let src = terms.iter().find(|(l, _)| *l == pref(src_lang)).map(|t| t.1.clone());
+        let tgt = terms.iter().find(|(l, _)| *l == pref(tgt_lang)).map(|t| t.1.clone());
+        if let (Some(s), Some(t)) = (src, tgt) {
+            if !s.is_empty() && !t.is_empty() {
+                out.push((s, t));
+            }
+        }
+    }
+    Ok(out)
+}
+
 fn apply_target(doc: &mut Document, id: &str, markup: String, status: Option<SegStatus>, rep: &mut ImportReport) {
     let Some(s) = doc.segment_mut(id) else {
         rep.unknown_ids.push(id.to_string());

@@ -668,3 +668,110 @@ mod tests {
         assert_ne!(c1, d.commit_id());
     }
 }
+
+// ----------------------------------------------------------------------------------------
+// Versioning (concept: Merkle tree over segments, JSON-Patch diffs)
+// ----------------------------------------------------------------------------------------
+
+fn h2(a: &str, b: &str) -> String {
+    sha256_hex(format!("{a}{b}").as_bytes())
+}
+
+/// Merkle root: segment leaves (id, source, target, status) → blocks → parts → document.
+/// Equal roots mean equal translation state; a changed segment changes one path only.
+pub fn merkle_root(doc: &Document) -> String {
+    let fold = |hs: Vec<String>| -> String {
+        if hs.is_empty() {
+            return sha256_hex(b"");
+        }
+        let mut level = hs;
+        while level.len() > 1 {
+            level = level.chunks(2).map(|c| if c.len() == 2 { h2(&c[0], &c[1]) } else { c[0].clone() }).collect();
+        }
+        level.pop().unwrap()
+    };
+    let parts: Vec<String> = doc
+        .parts
+        .iter()
+        .map(|p| {
+            fold(
+                p.blocks
+                    .iter()
+                    .map(|b| {
+                        fold(
+                            b.segments
+                                .iter()
+                                .map(|s| {
+                                    sha256_hex(
+                                        format!("{}\u{1}{}\u{1}{}\u{1}{}", s.id, s.source, s.target.as_deref().unwrap_or(""), s.status.as_str()).as_bytes(),
+                                    )
+                                })
+                                .collect(),
+                        )
+                    })
+                    .collect(),
+            )
+        })
+        .collect();
+    fold(parts)
+}
+
+/// One change between two versions, JSON-Patch style (RFC 6902 ops on a segment-keyed view).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct PatchOp {
+    pub op: String,
+    pub path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub from: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub value: Option<String>,
+}
+
+/// Segment-level diff `a → b`: targets, statuses, block decisions.
+pub fn diff(a: &Document, b: &Document) -> Vec<PatchOp> {
+    let mut out = vec![];
+    let am: BTreeMap<&str, &Segment> = a.segments().map(|s| (s.id.as_str(), s)).collect();
+    let bm: BTreeMap<&str, &Segment> = b.segments().map(|s| (s.id.as_str(), s)).collect();
+    for (id, sb) in &bm {
+        match am.get(id) {
+            None => out.push(PatchOp { op: "add".into(), path: format!("/segments/{id}"), from: None, value: Some(sb.source.clone()) }),
+            Some(sa) => {
+                if sa.target != sb.target {
+                    let op = if sa.target.is_none() {
+                        "add"
+                    } else if sb.target.is_none() {
+                        "remove"
+                    } else {
+                        "replace"
+                    };
+                    out.push(PatchOp { op: op.into(), path: format!("/segments/{id}/target"), from: sa.target.clone(), value: sb.target.clone() });
+                }
+                if sa.status != sb.status {
+                    out.push(PatchOp {
+                        op: "replace".into(),
+                        path: format!("/segments/{id}/status"),
+                        from: Some(sa.status.as_str().into()),
+                        value: Some(sb.status.as_str().into()),
+                    });
+                }
+            }
+        }
+    }
+    for id in am.keys().filter(|id| !bm.contains_key(*id)) {
+        out.push(PatchOp { op: "remove".into(), path: format!("/segments/{id}"), from: Some(am[id].source.clone()), value: None });
+    }
+    let ab: BTreeMap<&str, &Block> = a.blocks().map(|(_, bl)| (bl.id.as_str(), bl)).collect();
+    for (_, bb) in b.blocks() {
+        if let Some(ba) = ab.get(bb.id.as_str()) {
+            if ba.translate != bb.translate {
+                out.push(PatchOp {
+                    op: "replace".into(),
+                    path: format!("/blocks/{}/translate", bb.id),
+                    from: Some(format!("{:?}", ba.translate).to_lowercase()),
+                    value: Some(format!("{:?}", bb.translate).to_lowercase()),
+                });
+            }
+        }
+    }
+    out
+}

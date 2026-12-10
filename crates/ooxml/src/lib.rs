@@ -406,6 +406,11 @@ fn markup_to_body(markup: &str, tags: &[TagDef], base: &str, fl: Flavour) -> Str
 /// Context while walking a part.
 struct Walk<'a> {
     fl: Flavour,
+    /// Alt-text counter (`alt:N` locators).
+    alt_counter: u32,
+    /// Chart string-cache values (series names, categories): `cv:N` locators.
+    cv_counter: u32,
+    in_str_cache: bool,
     part_name: String,
     counter: u32,
     blocks: Vec<Block>,
@@ -524,6 +529,81 @@ fn walk_nodes(nodes: &mut [Node], w: &mut Walk) {
             walk_nodes(&mut e.children, w);
             continue;
         }
+        // Chart series names and category labels (c:strCache/c:pt/c:v).
+        if e.name == "c:v" && w.in_str_cache {
+            let idx = w.cv_counter;
+            w.cv_counter += 1;
+            let locator = format!("cv:{idx}");
+            let text: String = e.children.iter().filter_map(|c| if let Node::Text(t) = c { Some(t.as_str()) } else { None }).collect();
+            if let Some(map) = w.replace {
+                if let Some((markup, _, _)) = map.get(&locator) {
+                    e.children = vec![Node::Text(seg::escape(&seg::plain_text(markup)))];
+                }
+            } else if seg::unescape(&text).chars().filter(|c| c.is_alphabetic()).count() >= 2 {
+                let anchor = format!("{}#{}", w.part_name, locator);
+                w.blocks.push(Block {
+                    id: short_hash(&anchor),
+                    kind: BlockKind::Shape,
+                    ord: 200_000 + idx,
+                    bbox: None,
+                    z: 0,
+                    translate: Translate::Yes,
+                    why: Some("chart series/category".into()),
+                    lock_hash: None,
+                    style: None,
+                    tags: vec![],
+                    segments: vec![Segment::new(&format!("{anchor}#0"), seg::escape(&seg::unescape(&text)))],
+                    lines: vec![],
+                    locator,
+                    joiner: " ".into(),
+                    cell: None,
+                    level: None,
+                });
+            }
+            continue;
+        }
+        let saved_cache = w.in_str_cache;
+        if e.name == "c:strCache" {
+            w.in_str_cache = true;
+        }
+        if e.name == "c:numCache" {
+            w.in_str_cache = false;
+        }
+        // Alt text of pictures and shapes (wp:docPr / p:cNvPr @descr).
+        if e.name == "wp:docPr" || e.name == "p:cNvPr" {
+            let idx = w.alt_counter;
+            w.alt_counter += 1;
+            let locator = format!("alt:{idx}");
+            if let Some(map) = w.replace {
+                if let Some((markup, _, _)) = map.get(&locator) {
+                    let new = seg::plain_text(markup).replace('&', "&amp;").replace('"', "&quot;").replace('<', "&lt;");
+                    if let Some(old) = e.attr("descr") {
+                        let old_raw = old.replace('&', "&amp;").replace('"', "&quot;").replace('<', "&lt;");
+                        e.start = e.start.replacen(&format!("descr=\"{old_raw}\""), &format!("descr=\"{new}\""), 1);
+                    }
+                }
+            } else if let Some(d) = e.attr("descr").map(|d| seg::unescape(&d)).filter(|d| d.chars().filter(|c| c.is_alphabetic()).count() >= 2) {
+                let anchor = format!("{}#{}", w.part_name, locator);
+                w.blocks.push(Block {
+                    id: short_hash(&anchor),
+                    kind: BlockKind::Caption,
+                    ord: 100_000 + idx,
+                    bbox: None,
+                    z: 0,
+                    translate: Translate::Yes,
+                    why: Some("alt text".into()),
+                    lock_hash: None,
+                    style: None,
+                    tags: vec![],
+                    segments: vec![Segment::new(&format!("{anchor}#0"), seg::escape(&d))],
+                    lines: vec![],
+                    locator,
+                    joiner: " ".into(),
+                    cell: None,
+                    level: None,
+                });
+            }
+        }
         // Context tracking
         let is_cell = e.name == "w:tc" || e.name == "a:tc";
         let is_tbl = e.name == "w:tbl" || e.name == "a:tbl";
@@ -558,6 +638,7 @@ fn walk_nodes(nodes: &mut [Node], w: &mut Walk) {
         if is_tbl {
             w.cell_stack.pop();
         }
+        w.in_str_cache = saved_cache;
         if is_sp {
             w.title_shape = saved_title;
             w.shape_bbox = saved_bbox;
@@ -647,7 +728,23 @@ fn parts_of(names: &[String], kind: DocKind) -> Vec<(String, PartKind)> {
         }
         DocKind::Pdf => {}
     }
+    // Charts (titles, axis and series labels) and SmartArt (data model + drawing cache).
+    let mut extra: Vec<&String> = names
+        .iter()
+        .filter(|n| n.ends_with(".xml") && (n.contains("/charts/chart") || n.contains("/diagrams/data") || n.contains("/diagrams/drawing")))
+        .collect();
+    extra.sort();
+    out.extend(extra.into_iter().map(|n| (n.clone(), PartKind::Story)));
     out
+}
+
+/// Charts and SmartArt are DrawingML even inside DOCX.
+fn flavour_for(part: &str, kind: DocKind) -> Flavour {
+    if kind == DocKind::Pptx || part.contains("/charts/") || part.contains("/diagrams/") {
+        Flavour::Drawing
+    } else {
+        Flavour::Word
+    }
 }
 
 fn read_zip(bytes: &[u8]) -> Result<Vec<(String, Vec<u8>)>> {
@@ -667,13 +764,16 @@ pub fn parse(bytes: &[u8], src_name: &str, kind: DocKind) -> Result<Document> {
     let files = read_zip(bytes)?;
     let names: Vec<String> = files.iter().map(|(n, _)| n.clone()).collect();
     let mut doc = Document::new(src_name, kind, bytes);
-    let fl = if kind == DocKind::Pptx { Flavour::Drawing } else { Flavour::Word };
+    let _ = Flavour::Word;
     for (name, pk) in parts_of(&names, kind) {
         let xml_bytes = &files.iter().find(|(n, _)| *n == name).unwrap().1;
         let xml = String::from_utf8_lossy(xml_bytes).to_string();
         let mut nodes = dom::parse(&xml).with_context(|| format!("parsing {name}"))?;
         let mut w = Walk {
-            fl,
+            fl: flavour_for(&name, kind),
+            alt_counter: 0,
+            cv_counter: 0,
+            in_str_cache: false,
             part_name: name.clone(),
             counter: 0,
             blocks: vec![],
@@ -687,7 +787,18 @@ pub fn parse(bytes: &[u8], src_name: &str, kind: DocKind) -> Result<Document> {
         };
         walk_nodes(&mut nodes, &mut w);
         let mut blocks = w.blocks;
+        let special = if name.contains("/charts/") {
+            Some("chart label")
+        } else if name.contains("/diagrams/") {
+            Some("SmartArt")
+        } else {
+            None
+        };
         for b in blocks.iter_mut() {
+            if let Some(w) = special {
+                b.kind = BlockKind::Shape;
+                b.why.get_or_insert_with(|| w.into());
+            }
             if pk == PartKind::Comments {
                 b.translate = Translate::Ask;
                 b.why = Some("comment".into());
@@ -718,6 +829,7 @@ fn slide_size(files: &[(String, Vec<u8>)]) -> (Option<f32>, Option<f32>, String)
 pub fn write(original: &[u8], doc: &Document) -> Result<Vec<u8>> {
     let files = read_zip(original)?;
     let fl = if doc.kind == DocKind::Pptx { Flavour::Drawing } else { Flavour::Word };
+    let rtl = matches!(doc.tgt_lang.split(['-', '_']).next().unwrap_or(""), "ar" | "he" | "fa" | "ur" | "yi" | "ps");
     let mut replaced: BTreeMap<String, Vec<u8>> = BTreeMap::new();
     for part in &doc.parts {
         let mut map: BTreeMap<String, (String, Vec<TagDef>, String)> = BTreeMap::new();
@@ -741,7 +853,10 @@ pub fn write(original: &[u8], doc: &Document) -> Result<Vec<u8>> {
         let mut nodes = dom::parse(&xml)?;
         let mut scratch = Document::new("", doc.kind, b"");
         let mut w = Walk {
-            fl,
+            fl: flavour_for(&part.name, doc.kind),
+            alt_counter: 0,
+            cv_counter: 0,
+            in_str_cache: false,
             part_name: part.name.clone(),
             counter: 0,
             blocks: vec![],
@@ -755,8 +870,14 @@ pub fn write(original: &[u8], doc: &Document) -> Result<Vec<u8>> {
         };
         walk_nodes(&mut nodes, &mut w);
         let mut out = dom::serialize(&nodes);
-        if fl == Flavour::Word {
+        if flavour_for(&part.name, doc.kind) == Flavour::Word {
             out = retag_word_lang(&out, &doc.tgt_lang);
+            if rtl {
+                // right-to-left target: paragraph direction and complex-script runs
+                out = out.replace("<w:pPr>", "<w:pPr><w:bidi/>").replace("<w:rPr>", "<w:rPr><w:rtl/>");
+            }
+        } else if rtl {
+            out = out.replace("<a:pPr>", "<a:pPr rtl=\"1\">").replace("<a:pPr ", "<a:pPr rtl=\"1\" ").replace("rtl=\"1\" rtl=\"1\"", "rtl=\"1\"");
         }
         replaced.insert(part.name.clone(), out.into_bytes());
     }

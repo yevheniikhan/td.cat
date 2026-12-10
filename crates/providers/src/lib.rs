@@ -262,6 +262,62 @@ impl DeepL {
         }
     }
 
+    fn auth(&self) -> String {
+        format!("DeepL-Auth-Key {}", self.key)
+    }
+
+    /// Upload a glossary (`/v2/glossaries`, TSV entries). Returns the DeepL glossary id.
+    /// Entries with tabs/newlines are skipped; duplicates keep the first.
+    pub fn create_glossary(&self, name: &str, src: &str, tgt: &str, pairs: &[(String, String)]) -> Result<String> {
+        let mut seen = std::collections::HashSet::new();
+        let tsv: String = pairs
+            .iter()
+            .filter(|(s, t)| !s.trim().is_empty() && !t.trim().is_empty() && !(s.contains(['\t', '\n']) || t.contains(['\t', '\n'])))
+            .filter(|(s, _)| seen.insert(s.trim().to_string()))
+            .map(|(s, t)| format!("{}\t{}\n", s.trim(), t.trim()))
+            .collect();
+        if tsv.is_empty() {
+            bail!("glossary is empty");
+        }
+        let body = json!({
+            "name": name,
+            "source_lang": Self::lang(src, false).to_lowercase(),
+            "target_lang": src_free(&Self::lang(tgt, false)).to_lowercase(),
+            "entries": tsv,
+            "entries_format": "tsv"
+        });
+        let r = client().post(format!("{}/v2/glossaries", self.base)).header("Authorization", self.auth()).json(&body).send()?;
+        let st = r.status();
+        let v: Value = r.json().unwrap_or(Value::Null);
+        if !st.is_success() {
+            bail!("DeepL HTTP {st}: {}", v["message"].as_str().unwrap_or(""));
+        }
+        Ok(v["glossary_id"].as_str().unwrap_or("").to_string())
+    }
+
+    /// Supported languages (`/v2/languages?type=source|target`) and glossary pairs.
+    pub fn languages(&self) -> Result<(Vec<String>, Vec<String>, Vec<String>)> {
+        let get = |url: String| -> Result<Value> { Ok(client().get(url).header("Authorization", self.auth()).send()?.error_for_status()?.json()?) };
+        let codes = |v: &Value| -> Vec<String> {
+            v.as_array()
+                .cloned()
+                .unwrap_or_default()
+                .iter()
+                .map(|l| format!("{} {}", l["language"].as_str().unwrap_or(""), l["name"].as_str().unwrap_or("")))
+                .collect()
+        };
+        let src = codes(&get(format!("{}/v2/languages?type=source", self.base))?);
+        let tgt = codes(&get(format!("{}/v2/languages?type=target", self.base))?);
+        let pairs = get(format!("{}/v2/glossary-language-pairs", self.base))?["supported_languages"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default()
+            .iter()
+            .map(|p| format!("{}→{}", p["source_lang"].as_str().unwrap_or(""), p["target_lang"].as_str().unwrap_or("")))
+            .collect();
+        Ok((src, tgt, pairs))
+    }
+
     /// Account glossaries as `id — name (src→tgt, n entries)`.
     pub fn glossaries(&self) -> Result<Vec<String>> {
         let v: Value = client()
@@ -287,6 +343,10 @@ impl DeepL {
             })
             .collect())
     }
+}
+
+fn src_free(l: &str) -> &str {
+    l.split('-').next().unwrap_or(l)
 }
 
 impl Provider for DeepL {

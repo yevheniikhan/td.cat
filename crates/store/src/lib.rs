@@ -31,6 +31,9 @@ CREATE TABLE IF NOT EXISTS ir_commit(
   id TEXT PRIMARY KEY, parent TEXT, document_sha256 TEXT NOT NULL, message TEXT, created_at TEXT NOT NULL,
   json TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS ir_commit_doc ON ir_commit(document_sha256, created_at);
+CREATE TABLE IF NOT EXISTS branch(
+  name TEXT NOT NULL, document_sha256 TEXT NOT NULL, head TEXT NOT NULL, updated_at TEXT NOT NULL,
+  PRIMARY KEY(name, document_sha256));
 CREATE TABLE IF NOT EXISTS translation_job(
   id INTEGER PRIMARY KEY, document_sha256 TEXT NOT NULL, scenario TEXT NOT NULL, glossaries TEXT,
   ir_commit TEXT, target_sha256 TEXT, target_path TEXT, started_at TEXT NOT NULL, finished_at TEXT);
@@ -248,6 +251,22 @@ impl Store {
     }
 
     /// Fuzzy lookup: exact hash hits first, then FTS5 trigram candidates scored in Rust.
+    /// Concordance search: TM units whose source or target contains `query` (case-insensitive),
+    /// newest first. Returns `(src, tgt, created_at)` markup.
+    pub fn concordance(&self, query: &str, src_lang: &str, tgt_lang: &str, limit: usize) -> Result<Vec<(String, String, String)>> {
+        let q = query.trim();
+        if q.chars().count() < 2 {
+            return Ok(vec![]);
+        }
+        let like = format!("%{}%", q.replace('%', "\\%").replace('_', "\\_"));
+        let mut st = self.conn.prepare(
+            "SELECT src, tgt, created_at FROM tm_unit WHERE src_lang=?1 AND tgt_lang=?2
+             AND (src LIKE ?3 ESCAPE '\\' OR tgt LIKE ?3 ESCAPE '\\') ORDER BY id DESC LIMIT ?4",
+        )?;
+        let rows = st.query_map(params![src_lang, tgt_lang, like, limit as i64], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+        Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+    }
+
     pub fn tm_lookup(
         &self,
         src: &str,
@@ -548,6 +567,23 @@ impl Store {
 
     /// Latest commit for a document with the same *name* (for incremental updates of a new
     /// version of the same file).
+    /// Point a named branch (e.g. `review`, `client-v2`) of a document at a commit.
+    pub fn set_branch(&self, name: &str, document_sha256: &str, head: &str) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO branch(name, document_sha256, head, updated_at) VALUES (?1,?2,?3,?4)
+             ON CONFLICT(name, document_sha256) DO UPDATE SET head=excluded.head, updated_at=excluded.updated_at",
+            params![name, document_sha256, head, now()],
+        )?;
+        Ok(())
+    }
+
+    /// Branches of a document: `(name, head)`.
+    pub fn branches(&self, document_sha256: &str) -> Result<Vec<(String, String)>> {
+        let mut st = self.conn.prepare("SELECT name, head FROM branch WHERE document_sha256=?1 ORDER BY name")?;
+        let rows = st.query_map(params![document_sha256], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+    }
+
     pub fn latest_commit_by_name(&self, name: &str) -> Result<Option<String>> {
         Ok(self
             .conn
@@ -682,6 +718,17 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn concordance_finds_phrases_in_both_languages() {
+        let st = Store::open_memory().unwrap();
+        st.tm_add("Certified forest districts protect rare species.", "Сертифіковані лісництва охороняють рідкісні види.", "en", "uk", None, None, "test")
+            .unwrap();
+        st.tm_add("Clear-cuts are detected within days.", "Суцільні рубки виявляють за лічені дні.", "en", "uk", None, None, "test").unwrap();
+        assert_eq!(st.concordance("forest district", "en", "uk", 10).unwrap().len(), 1);
+        assert_eq!(st.concordance("рубки", "en", "uk", 10).unwrap().len(), 1);
+        assert_eq!(st.concordance("50%_", "en", "uk", 10).unwrap().len(), 0);
+    }
 
     #[test]
     fn tm_fuzzy_and_context() {

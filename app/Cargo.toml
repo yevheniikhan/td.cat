@@ -42,4 +42,4 @@ winresource = "0.1"
 [package.metadata.winresource]
 ProductName = "td.cat"
 FileDescription = "td.cat — layout-preserving CAT translator"
-LegalCopyright = "© 2026 Pavlo Kravets. MIT OR Apache-2.0"
+LegalCopyright = "© 2026 Yevhenii Khan. MIT OR Apache-2.0"

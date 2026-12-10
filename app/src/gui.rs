@@ -12,11 +12,23 @@ use tdcat_ir::*;
 use tdcat_providers::ProviderConfig;
 use tdcat_segment as seg;
 
-const GREEN: Color32 = Color32::from_rgb(22, 101, 52);
-const GREEN_LIGHT: Color32 = Color32::from_rgb(222, 240, 228);
-const AMBER: Color32 = Color32::from_rgb(214, 158, 0);
-const RED: Color32 = Color32::from_rgb(185, 45, 40);
-const GREY: Color32 = Color32::from_rgb(120, 128, 124);
+// Palette: paper and ink; gold (from the logo) for warnings, oxblood for errors. No rounding anywhere.
+const PAPER: Color32 = Color32::from_rgb(245, 243, 238);
+const SHEET: Color32 = Color32::from_rgb(255, 255, 255);
+const FAINT: Color32 = Color32::from_rgb(250, 249, 246);
+const INK: Color32 = Color32::from_rgb(20, 20, 20);
+const INK2: Color32 = Color32::from_rgb(70, 70, 68);
+const MUTED: Color32 = Color32::from_rgb(138, 135, 128);
+const RULE: Color32 = Color32::from_rgb(218, 214, 204);
+const RULE_LIGHT: Color32 = Color32::from_rgb(236, 233, 225);
+const RULE_STRONG: Color32 = Color32::from_rgb(184, 179, 167);
+const SELECT: Color32 = Color32::from_rgb(232, 228, 216);
+// Greys carry all states; colour only where attention is needed.
+const ACCENT: Color32 = Color32::from_rgb(120, 117, 110);
+const OK: Color32 = Color32::from_rgb(70, 70, 68);
+const WARN: Color32 = Color32::from_rgb(158, 112, 24);
+const BAD: Color32 = Color32::from_rgb(140, 36, 36);
+const R0: CornerRadius = CornerRadius::ZERO;
 
 pub fn run() {
     let icon = image::load_from_memory(include_bytes!("../../assets/icon.png")).ok().map(|i| {
@@ -56,21 +68,146 @@ fn setup_style(ctx: &egui::Context) {
         fonts.families.entry(egui::FontFamily::Monospace).or_default().insert(0, "mono".into());
     }
     ctx.set_fonts(fonts);
+
     let mut v = egui::Visuals::light();
-    v.selection.bg_fill = Color32::from_rgb(198, 228, 207);
-    v.selection.stroke = Stroke::new(1.0, GREEN);
-    v.hyperlink_color = GREEN;
-    v.panel_fill = Color32::from_rgb(247, 249, 248);
-    v.window_fill = Color32::from_rgb(252, 253, 252);
-    v.extreme_bg_color = Color32::WHITE;
-    v.widgets.hovered.bg_stroke = Stroke::new(1.0, GREEN);
-    v.widgets.active.bg_fill = GREEN_LIGHT;
+    let w = &mut v.widgets;
+    for wv in [&mut w.noninteractive, &mut w.inactive, &mut w.hovered, &mut w.active, &mut w.open] {
+        wv.corner_radius = R0;
+        wv.expansion = 0.0;
+        wv.fg_stroke = Stroke::new(1.0, INK);
+    }
+    w.noninteractive.bg_fill = PAPER;
+    w.noninteractive.weak_bg_fill = PAPER;
+    w.noninteractive.bg_stroke = Stroke::new(1.0, RULE);
+    w.noninteractive.fg_stroke = Stroke::new(1.0, INK2);
+    w.inactive.bg_fill = SHEET;
+    w.inactive.weak_bg_fill = SHEET;
+    w.inactive.bg_stroke = Stroke::new(1.0, RULE_STRONG);
+    w.hovered.bg_fill = SHEET;
+    w.hovered.weak_bg_fill = FAINT;
+    w.hovered.bg_stroke = Stroke::new(1.0, INK);
+    w.active.bg_fill = SELECT;
+    w.active.weak_bg_fill = SELECT;
+    w.active.bg_stroke = Stroke::new(1.0, INK);
+    w.open.bg_fill = SELECT;
+    w.open.weak_bg_fill = SELECT;
+    w.open.bg_stroke = Stroke::new(1.0, INK);
+    v.selection.bg_fill = SELECT;
+    v.selection.stroke = Stroke::new(1.0, INK);
+    v.hyperlink_color = INK;
+    v.panel_fill = PAPER;
+    v.window_fill = SHEET;
+    v.extreme_bg_color = SHEET;
+    v.faint_bg_color = FAINT;
+    v.warn_fg_color = WARN;
+    v.error_fg_color = BAD;
+    v.window_corner_radius = R0;
+    v.menu_corner_radius = R0;
+    v.window_shadow = egui::epaint::Shadow::NONE;
+    v.popup_shadow = egui::epaint::Shadow::NONE;
+    v.window_stroke = Stroke::new(1.0, RULE_STRONG);
+    v.override_text_color = Some(INK);
+    v.slider_trailing_fill = true;
     ctx.set_theme(egui::ThemePreference::Light);
     ctx.set_visuals_of(egui::Theme::Light, v);
     ctx.style_mut_of(egui::Theme::Light, |s| {
-        s.spacing.item_spacing = Vec2::new(8.0, 5.0);
-        s.spacing.button_padding = Vec2::new(9.0, 4.0);
+        use egui::{FontFamily::*, FontId, TextStyle};
+        s.text_styles = [
+            (TextStyle::Heading, FontId::new(17.0, Proportional)),
+            (TextStyle::Body, FontId::new(13.5, Proportional)),
+            (TextStyle::Button, FontId::new(13.5, Proportional)),
+            (TextStyle::Small, FontId::new(11.0, Proportional)),
+            (TextStyle::Monospace, FontId::new(12.5, Monospace)),
+        ]
+        .into();
+        s.spacing.item_spacing = Vec2::new(8.0, 6.0);
+        s.spacing.button_padding = Vec2::new(10.0, 4.0);
+        s.spacing.interact_size.y = 24.0;
+        s.spacing.window_margin = egui::Margin::same(14);
+        s.spacing.menu_margin = egui::Margin::same(4);
     });
+}
+
+/// Small uppercase section caption.
+fn section(ui: &mut egui::Ui, text: &str) {
+    ui.add_space(6.0);
+    ui.label(RichText::new(text.to_uppercase()).size(10.5).strong().color(MUTED));
+}
+
+/// The one filled button style: ink on paper.
+fn primary(text: &str) -> egui::Button<'static> {
+    egui::Button::new(RichText::new(text.to_string()).color(SHEET).strong()).fill(INK).stroke(Stroke::new(1.0, INK))
+}
+
+/// Square status marker: filled for a state reached, outline for an empty one.
+fn marker(painter: &egui::Painter, center: egui::Pos2, (col, filled): (Color32, bool)) {
+    let r = egui::Rect::from_center_size(center, Vec2::splat(8.0));
+    if filled {
+        painter.rect_filled(r, R0, col);
+    } else {
+        painter.rect_stroke(r, R0, Stroke::new(1.0, col), StrokeKind::Inside);
+    }
+}
+
+fn seg_marker(s: &Segment, locked: bool) -> (Color32, bool) {
+    if locked {
+        return (RULE_STRONG, false);
+    }
+    if s.note.is_some() {
+        return (WARN, true);
+    }
+    match s.status {
+        SegStatus::NotTranslated => (MUTED, false),
+        SegStatus::Translated => (ACCENT, true),
+        SegStatus::Reviewed => (OK, true),
+        SegStatus::Approved => (INK, true),
+        SegStatus::Rejected => (BAD, true),
+    }
+}
+
+/// Flat list row: optional marker, left text (clipped), right-aligned figure.
+fn list_row(ui: &mut egui::Ui, selected: bool, mark: Option<(Color32, bool)>, left: &str, right: &str, color: Color32) -> egui::Response {
+    let h = 22.0;
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), h), Sense::click());
+    let p = ui.painter_at(rect);
+    if selected {
+        p.rect_filled(rect, R0, SELECT);
+        p.rect_filled(egui::Rect::from_min_size(rect.min, Vec2::new(3.0, h)), R0, INK);
+    } else if resp.hovered() {
+        p.rect_filled(rect, R0, FAINT);
+    }
+    let cy = rect.center().y;
+    let mut x = rect.left() + 10.0;
+    if let Some(m) = mark {
+        marker(&p, egui::pos2(x + 4.0, cy), m);
+        x += 16.0;
+    }
+    let right_w = if right.is_empty() { 0.0 } else { p.layout_no_wrap(right.to_string(), egui::FontId::monospace(11.5), MUTED).size().x + 14.0 };
+    let clip = egui::Rect::from_min_max(egui::pos2(x, rect.top()), egui::pos2(rect.right() - right_w, rect.bottom()));
+    ui.painter_at(clip).text(egui::pos2(x, cy), egui::Align2::LEFT_CENTER, left, egui::FontId::proportional(13.0), color);
+    if !right.is_empty() {
+        p.text(egui::pos2(rect.right() - 8.0, cy), egui::Align2::RIGHT_CENTER, right, egui::FontId::monospace(11.5), MUTED);
+    }
+    resp
+}
+
+/// Text tab with a 2 px ink underline when selected.
+fn tab(ui: &mut egui::Ui, selected: bool, text: &str) -> bool {
+    let galley = ui.painter().layout_no_wrap(text.to_string(), egui::FontId::proportional(13.0), if selected { INK } else { MUTED });
+    let (rect, resp) = ui.allocate_exact_size(galley.size() + Vec2::new(14.0, 12.0), Sense::click());
+    ui.painter().galley(rect.min + Vec2::new(7.0, 5.0), galley, INK);
+    if selected {
+        ui.painter().rect_filled(egui::Rect::from_min_max(egui::pos2(rect.left(), rect.bottom() - 2.0), rect.max), R0, INK);
+    } else if resp.hovered() {
+        ui.painter().rect_filled(egui::Rect::from_min_max(egui::pos2(rect.left(), rect.bottom() - 1.0), rect.max), R0, RULE_STRONG);
+    }
+    resp.clicked()
+}
+
+/// Thin full-width rule.
+fn rule(ui: &mut egui::Ui, col: Color32) {
+    let (r, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover());
+    ui.painter().rect_filled(r, R0, col);
 }
 
 /// Messages from background jobs.
@@ -160,6 +297,7 @@ pub struct TdApp {
     models: Vec<String>,
     gui_glossary: GlossaryUi,
     scroll_to_selected: bool,
+    mark: Option<egui::TextureHandle>,
 }
 
 impl TdApp {
@@ -218,6 +356,11 @@ impl TdApp {
                 term_verified: true,
             },
             scroll_to_selected: false,
+            mark: image::load_from_memory(include_bytes!("../../assets/mark.png")).ok().map(|i| {
+                let i = i.to_rgba8();
+                let size = [i.width() as usize, i.height() as usize];
+                cc.egui_ctx.load_texture("mark", egui::ColorImage::from_rgba_unmultiplied(size, i.as_raw()), egui::TextureOptions::LINEAR)
+            }),
         };
         if app.engine.is_none() {
             app.status = t(lang, "pdfium_missing").into();
@@ -408,7 +551,7 @@ impl TdApp {
                     if let Some(p) = p {
                         self.project = Some(*p);
                     }
-                    self.logln(format!("⚠ {e}"));
+                    self.logln(format!("{}: {e}", t(self.lang, "error")));
                 }
             }
         }
@@ -527,7 +670,7 @@ impl TdApp {
                 }
                 if let Some(ns) = status {
                     if let Err(e) = core::set_status(p, st, &id, ns, "user:gui") {
-                        self.status = format!("⚠ {e}");
+                        self.status = format!("{}: {e}", t(self.lang, "error"));
                     }
                 }
             } else if changed {
@@ -555,17 +698,21 @@ impl TdApp {
     fn command_bar(&mut self, ui: &mut egui::Ui) {
         let busy = self.busy.is_some();
         let has = self.project.is_some();
-        ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new("td.cat").strong().size(18.0).color(GREEN));
+        ui.horizontal(|ui| {
+            if let Some(m) = &self.mark {
+                let h = 22.0;
+                ui.add(egui::Image::from_texture(egui::load::SizedTexture::new(m.id(), Vec2::new(h * 0.75, h))));
+            }
+            ui.label(RichText::new("td.cat").strong().size(16.0).color(INK));
+            ui.add_space(4.0);
             ui.separator();
-            if ui.add_enabled(!busy, egui::Button::new(format!("📂 {}", self.tr("open")))).clicked() {
+            if ui.add_enabled(!busy, egui::Button::new(self.tr("open"))).clicked() {
                 self.open_dialog();
             }
-            if ui.add_enabled(has && !busy, egui::Button::new(format!("💾 {}", self.tr("save")))).clicked() {
+            if ui.add_enabled(has && !busy, egui::Button::new(self.tr("save"))).clicked() {
                 self.save_project_dialog();
             }
             ui.separator();
-            ui.label(self.tr("provider"));
             let mut kind = self.settings.provider.kind.clone();
             egui::ComboBox::from_id_salt("prov").selected_text(provider_label(&kind)).width(170.0).show_ui(ui, |ui| {
                 for k in ProviderConfig::kinds() {
@@ -578,62 +725,67 @@ impl TdApp {
                 self.models.clear();
                 let _ = self.settings.save();
             }
-            if ui
-                .add_enabled(has && !busy, egui::Button::new(RichText::new(format!("▶ {}", self.tr("translate"))).strong().color(Color32::WHITE)).fill(GREEN))
-                .clicked()
-            {
+            if ui.add_enabled(has && !busy, primary(self.tr("translate"))).clicked() {
                 self.start_translate(vec![]);
             }
-            if ui.add_enabled(has && !busy, egui::Button::new(format!("🧠 {}", self.tr("pretranslate")))).clicked() {
+            if ui.add_enabled(has && !busy, egui::Button::new(self.tr("pretranslate"))).clicked() {
                 self.pretranslate();
             }
-            if ui.add_enabled(has && !busy, egui::Button::new(format!("✓ {}", self.tr("qa")))).clicked() {
+            ui.separator();
+            if ui.add_enabled(has && !busy, egui::Button::new(self.tr("qa"))).clicked() {
                 self.commit_editor_into(None);
                 self.run_qa(&[]);
             }
-            if ui.add_enabled(has && !busy, egui::Button::new(format!("⎙ {}", self.tr("build")))).clicked() {
+            if ui.add_enabled(has && !busy, egui::Button::new(self.tr("build"))).clicked() {
                 self.commit_editor_into(None);
                 self.start_build();
             }
             ui.add_enabled_ui(has && !busy, |ui| {
-                ui.menu_button(format!("⇪ {}", self.tr("export")), |ui| {
+                ui.menu_button(format!("{} ▾", self.tr("exchange")), |ui| {
                     for (fmt, label, ext) in [
-                        ("xliff2", "XLIFF 2.0 (memoQ, Phrase, OmegaT…)", "xlf"),
-                        ("sdlxliff", "SDLXLIFF (Trados Studio)", "sdlxliff"),
+                        ("xliff2", "XLIFF 2.0 · memoQ, Phrase, OmegaT", "xlf"),
+                        ("sdlxliff", "SDLXLIFF · Trados Studio", "sdlxliff"),
                         ("bilingual-docx", "Bilingual DOCX", "docx"),
                         ("ir-xml", "IR XML", "xml"),
                         ("ir-json", "IR JSON", "json"),
                     ] {
-                        if ui.button(label).clicked() {
+                        if ui.button(format!("{} {label}", self.tr("export"))).clicked() {
                             self.export(fmt, ext);
                             ui.close();
                         }
                     }
+                    ui.separator();
+                    if ui.button(self.tr("import")).clicked() {
+                        self.import_cat();
+                        ui.close();
+                    }
                 });
-                if ui.button(format!("⇩ {}", self.tr("import"))).clicked() {
-                    self.import_cat();
-                }
             });
             ui.separator();
-            if ui.button(format!("📚 {}", self.tr("glossaries"))).clicked() {
+            if ui.button(self.tr("glossaries")).clicked() {
                 self.show_glossaries = true;
             }
-            if ui.button(format!("⚙ {}", self.tr("settings"))).clicked() {
+            if ui.button(self.tr("settings")).clicked() {
                 self.show_settings = true;
             }
-            if ui.button("🕓").on_hover_text(self.tr("history")).clicked() {
-                self.show_history = true;
-            }
-            if ui.button("ℹ").on_hover_text(self.tr("about")).clicked() {
-                self.show_about = true;
-            }
-            ui.separator();
-            let lang = if self.lang == Lang::Uk { "UA" } else { "EN" };
-            if ui.small_button(lang).on_hover_text(self.tr("ui_lang")).clicked() {
-                self.lang = if self.lang == Lang::Uk { Lang::En } else { Lang::Uk };
-                self.settings.ui_lang = self.lang.code().into();
-                let _ = self.settings.save();
-            }
+            ui.menu_button("⋯", |ui| {
+                if ui.button(self.tr("history")).clicked() {
+                    self.show_history = true;
+                    ui.close();
+                }
+                if ui.button(self.tr("about")).clicked() {
+                    self.show_about = true;
+                    ui.close();
+                }
+                ui.separator();
+                let other = if self.lang == Lang::Uk { "English interface" } else { "Українська мова інтерфейсу" };
+                if ui.button(other).clicked() {
+                    self.lang = if self.lang == Lang::Uk { Lang::En } else { Lang::Uk };
+                    self.settings.ui_lang = self.lang.code().into();
+                    let _ = self.settings.save();
+                    ui.close();
+                }
+            });
         });
     }
 
@@ -648,7 +800,7 @@ impl TdApp {
                 self.sync_editor();
                 self.logln(m);
             }
-            Err(e) => self.logln(format!("⚠ {e:#}")),
+            Err(e) => self.logln(format!("{}: {e:#}", t(self.lang, "error"))),
         }
     }
 
@@ -667,7 +819,7 @@ impl TdApp {
             let r = p.save_project(&path);
             self.logln(match r {
                 Ok(_) => format!("saved {}", path.display()),
-                Err(e) => format!("⚠ {e:#}"),
+                Err(e) => format!("{}: {e:#}", t(self.lang, "error")),
             });
         }
     }
@@ -680,7 +832,7 @@ impl TdApp {
             let r = core::export_cat(p, fmt, &path);
             self.logln(match r {
                 Ok(_) => format!("{} → {}", fmt, path.display()),
-                Err(e) => format!("⚠ {e:#}"),
+                Err(e) => format!("{}: {e:#}", t(self.lang, "error")),
             });
         }
     }
@@ -697,26 +849,31 @@ impl TdApp {
                 self.sync_editor();
                 self.logln(m);
             }
-            Err(e) => self.logln(format!("⚠ {e:#}")),
+            Err(e) => self.logln(format!("{}: {e:#}", t(self.lang, "error"))),
         }
     }
 
     fn left_panel(&mut self, ui: &mut egui::Ui) {
         let Some(p) = &self.project else {
-            ui.label(RichText::new(self.tr("parts")).strong());
+            section(ui, self.tr("parts"));
             return;
         };
         let st = p.doc.stats();
-        ui.label(RichText::new(&p.doc.src).strong());
-        ui.label(format!("{} · {} → {}", p.doc.kind.as_str().to_uppercase(), p.doc.src_lang, p.doc.tgt_lang));
+        ui.add_space(6.0);
+        ui.label(RichText::new(&p.doc.src).strong().size(14.0));
+        ui.label(RichText::new(format!("{} · {} → {}", p.doc.kind.as_str().to_uppercase(), p.doc.src_lang, p.doc.tgt_lang)).small().color(MUTED));
         let frac = if st.translatable > 0 { st.translated as f32 / st.translatable as f32 } else { 0.0 };
-        ui.add(egui::ProgressBar::new(frac).text(format!("{}/{} · {} {}", st.translated, st.translatable, st.words, self.tr("words"))));
-        ui.separator();
-        ui.label(RichText::new(self.tr("parts")).strong());
+        ui.add(egui::ProgressBar::new(frac).desired_height(4.0).fill(INK).corner_radius(R0));
+        ui.label(
+            RichText::new(format!("{} / {} {} · {} {}", st.translated, st.translatable, self.tr("segments"), st.words, self.tr("words"))).small().color(MUTED),
+        );
+        section(ui, self.tr("parts"));
+        rule(ui, RULE);
         let mut new_filter = self.part_filter;
         let mut goto_page: Option<usize> = None;
-        egui::ScrollArea::vertical().id_salt("parts").max_height(ui.available_height() * 0.45).show(ui, |ui| {
-            if ui.selectable_label(new_filter.is_none(), self.tr("all")).clicked() {
+        egui::ScrollArea::vertical().id_salt("parts").max_height(ui.available_height() * 0.4).show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            if list_row(ui, new_filter.is_none(), None, self.tr("all"), &format!("{}/{}", st.translated, st.translatable), INK).clicked() {
                 new_filter = None;
             }
             for (i, part) in p.doc.parts.iter().enumerate() {
@@ -727,16 +884,16 @@ impl TdApp {
                     PartKind::Page => format!("{} {}", self.tr("page"), i + 1),
                     _ => short_part(&part.name),
                 };
-                let mark = if total == 0 {
-                    "·"
+                let m = if total == 0 {
+                    (RULE_STRONG, false)
                 } else if done == total {
-                    "✔"
+                    (INK, true)
                 } else if done > 0 {
-                    "◐"
+                    (ACCENT, true)
                 } else {
-                    "○"
+                    (MUTED, false)
                 };
-                if ui.selectable_label(new_filter == Some(i), format!("{mark} {label}  ({done}/{total})")).clicked() {
+                if list_row(ui, new_filter == Some(i), Some(m), &label, &format!("{done}/{total}"), INK).clicked() {
                     new_filter = Some(i);
                     goto_page = Some(i);
                 }
@@ -749,29 +906,27 @@ impl TdApp {
             }
             self.rebuild_rows();
         }
-        ui.separator();
-        ui.label(RichText::new(self.tr("blocks")).strong());
+        section(ui, self.tr("blocks"));
+        rule(ui, RULE);
         let Some(p) = &self.project else { return };
         let mut pick: Option<(usize, usize)> = None;
         let mut toggle: Option<(usize, usize, Translate)> = None;
         let sel = self.selected_row();
         egui::ScrollArea::vertical().id_salt("blocks").show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 0.0;
             for (pi, part) in p.doc.parts.iter().enumerate() {
                 if self.part_filter.map_or(false, |x| x != pi) {
                     continue;
                 }
                 for (bi, b) in part.blocks.iter().enumerate() {
-                    let (icon, col) = match b.translate {
-                        Translate::Yes => ("●", GREEN),
-                        Translate::No => ("🔒", GREY),
-                        Translate::Ask => ("?", AMBER),
+                    let (m, col) = match b.translate {
+                        Translate::Yes => ((INK, b.is_translated()), INK),
+                        Translate::No => ((RULE_STRONG, false), MUTED),
+                        Translate::Ask => ((WARN, false), INK2),
                     };
-                    let text: String = seg::plain_text(&b.source()).chars().take(38).collect();
+                    let text: String = seg::plain_text(&b.source()).chars().take(60).collect();
                     let selected = sel.map_or(false, |r| r.p == pi && r.b == bi);
-                    let resp = ui.selectable_label(
-                        selected,
-                        RichText::new(format!("{icon} {:<9} {text}", kind_short(b.kind))).color(if selected { Color32::BLACK } else { col }).size(12.5),
-                    );
+                    let resp = list_row(ui, selected, Some(m), &text, kind_short(b.kind), col);
                     let resp = if let Some(w) = &b.why { resp.on_hover_text(w) } else { resp };
                     if resp.clicked() {
                         pick = Some((pi, bi));
@@ -827,17 +982,22 @@ impl TdApp {
     }
 
     fn right_panel(&mut self, ui: &mut egui::Ui) {
+        ui.add_space(4.0);
         ui.horizontal(|ui| {
-            for (tab, k) in [(RightTab::Inspector, "inspector"), (RightTab::Tm, "tm"), (RightTab::Terms, "terms"), (RightTab::History, "history")] {
-                let label = match tab {
-                    RightTab::Tm => format!("{} ({})", t(self.lang, k), self.tm_matches.len()),
-                    RightTab::Terms => format!("{} ({})", t(self.lang, k), self.term_hits.len()),
+            ui.spacing_mut().item_spacing.x = 0.0;
+            for (tb, k) in [(RightTab::Inspector, "inspector"), (RightTab::Tm, "tm"), (RightTab::Terms, "terms"), (RightTab::History, "seg_history")] {
+                let label = match tb {
+                    RightTab::Tm => format!("{} {}", t(self.lang, k), self.tm_matches.len()),
+                    RightTab::Terms => format!("{} {}", t(self.lang, k), self.term_hits.len()),
                     _ => t(self.lang, k).to_string(),
                 };
-                ui.selectable_value(&mut self.right_tab, tab, label);
+                if tab(ui, self.right_tab == tb, &label) {
+                    self.right_tab = tb;
+                }
             }
         });
-        ui.separator();
+        rule(ui, RULE);
+        ui.add_space(6.0);
         let Some(r) = self.selected_row() else { return };
         let (Some(b), Some(s)) = (self.block_at(r).cloned(), self.seg_at(r).cloned()) else { return };
         match self.right_tab {
@@ -846,11 +1006,11 @@ impl TdApp {
                     ui.label("ID");
                     ui.monospace(&s.id);
                     ui.end_row();
-                    ui.label("Block");
+                    ui.label(self.tr("block"));
                     ui.monospace(format!("{} · {:?}", b.id, b.kind));
                     ui.end_row();
                     ui.label(self.tr("status"));
-                    ui.label(status_rich(s.status));
+                    ui.label(status_rich(self.lang, s.status));
                     ui.end_row();
                     ui.label(self.tr("origin"));
                     ui.label(format!("{:?}{}", s.origin, s.provider.as_ref().map(|p| format!(" · {p}")).unwrap_or_default()));
@@ -893,12 +1053,12 @@ impl TdApp {
                             } else {
                                 format!("{{{}/}} {}", tg.id, tg.label)
                             };
-                            ui.label(RichText::new(txt).monospace().background_color(GREEN_LIGHT));
+                            ui.label(RichText::new(txt).monospace().background_color(SELECT));
                         }
                     });
                 }
                 if let Some(n) = &s.note {
-                    ui.colored_label(AMBER, n);
+                    ui.colored_label(WARN, n);
                 }
                 ui.separator();
                 ui.horizontal_wrapped(|ui| {
@@ -912,28 +1072,31 @@ impl TdApp {
             }
             RightTab::Tm => {
                 if self.tm_matches.is_empty() {
-                    ui.label(RichText::new(self.tr("no_tm")).color(GREY));
+                    ui.label(RichText::new(self.tr("no_tm")).color(MUTED));
                 }
                 let mut insert: Option<String> = None;
                 for (i, m) in self.tm_matches.iter().enumerate() {
-                    egui::Frame::group(ui.style()).show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            let col = if m.score >= 100 {
-                                GREEN
-                            } else if m.score >= 85 {
-                                AMBER
-                            } else {
-                                GREY
-                            };
-                            ui.label(RichText::new(format!("{}%", m.score)).strong().color(col));
-                            ui.label(RichText::new(format!("Ctrl+{}", i + 1)).small().color(GREY));
+                    ui.horizontal(|ui| {
+                        let col = if m.score >= 100 {
+                            OK
+                        } else if m.score >= 85 {
+                            WARN
+                        } else {
+                            MUTED
+                        };
+                        ui.label(RichText::new(format!("{}%", m.score)).monospace().strong().color(col));
+                        ui.label(RichText::new(format!("Ctrl+{}", i + 1)).small().color(MUTED));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if ui.small_button(t(self.lang, "insert")).clicked() {
                                 insert = Some(m.tgt.clone());
                             }
                         });
-                        ui.label(RichText::new(seg::to_display(&m.src)).color(GREY));
-                        ui.label(seg::to_display(&m.tgt));
                     });
+                    ui.label(RichText::new(seg::to_display(&m.src)).color(MUTED));
+                    ui.label(seg::to_display(&m.tgt));
+                    ui.add_space(4.0);
+                    rule(ui, RULE_LIGHT);
+                    ui.add_space(4.0);
                 }
                 if let Some(x) = insert {
                     self.editor = seg::to_display(&x);
@@ -941,7 +1104,7 @@ impl TdApp {
             }
             RightTab::Terms => {
                 if self.term_hits.is_empty() {
-                    ui.label(RichText::new(self.tr("no_terms")).color(GREY));
+                    ui.label(RichText::new(self.tr("no_terms")).color(MUTED));
                 }
                 let mut ins: Option<String> = None;
                 for (a, b) in &self.term_hits {
@@ -971,7 +1134,7 @@ impl TdApp {
                                 h["author"].as_str().unwrap_or("")
                             ))
                             .small()
-                            .color(GREY),
+                            .color(MUTED),
                         );
                         ui.label(seg::to_display(h["tgt"].as_str().unwrap_or("")));
                         ui.separator();
@@ -986,17 +1149,22 @@ impl TdApp {
         let n_pages = p.doc.parts.len();
         let Some(engine) = self.engine.clone() else { return };
         ui.horizontal(|ui| {
-            if ui.small_button("◀").clicked() && self.page > 0 {
-                self.page -= 1;
+            ui.spacing_mut().item_spacing.x = 0.0;
+            if tab(ui, self.preview_mode == PreviewMode::Original, t(self.lang, "original")) {
+                self.preview_mode = PreviewMode::Original;
             }
-            ui.label(format!("{} {}/{}", t(self.lang, "page"), self.page + 1, n_pages));
-            if ui.small_button("▶").clicked() && self.page + 1 < n_pages {
-                self.page += 1;
+            if self.translated_pdf.is_some() && tab(ui, self.preview_mode == PreviewMode::Translated, t(self.lang, "translated")) {
+                self.preview_mode = PreviewMode::Translated;
             }
-            ui.separator();
-            ui.selectable_value(&mut self.preview_mode, PreviewMode::Original, t(self.lang, "original"));
-            ui.add_enabled_ui(self.translated_pdf.is_some(), |ui| {
-                ui.selectable_value(&mut self.preview_mode, PreviewMode::Translated, t(self.lang, "translated"));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                if ui.small_button("›").clicked() && self.page + 1 < n_pages {
+                    self.page += 1;
+                }
+                ui.label(RichText::new(format!("{} {} / {}", t(self.lang, "page"), self.page + 1, n_pages)).color(INK2));
+                if ui.small_button("‹").clicked() && self.page > 0 {
+                    self.page -= 1;
+                }
             });
         });
         let mode = if self.translated_pdf.is_none() { PreviewMode::Original } else { self.preview_mode };
@@ -1011,7 +1179,7 @@ impl TdApp {
                     self.preview_tex = Some((key, tex, size));
                 }
                 Err(e) => {
-                    ui.colored_label(RED, format!("{e}"));
+                    ui.colored_label(BAD, format!("{e}"));
                     return;
                 }
             }
@@ -1027,6 +1195,7 @@ impl TdApp {
             let h = w * size[1] as f32 / size[0] as f32;
             let resp = ui.add(egui::Image::from_texture(egui::load::SizedTexture::new(tex.id(), Vec2::new(w, h))).sense(Sense::click()));
             let rect = resp.rect;
+            ui.painter().rect_stroke(rect, R0, Stroke::new(1.0, RULE_STRONG), StrokeKind::Outside);
             let sx = rect.width() / pw;
             let sy = rect.height() / ph;
             let painter = ui.painter_at(rect);
@@ -1041,19 +1210,18 @@ impl TdApp {
                 let col = match b.translate {
                     Translate::Yes => {
                         if b.is_translated() {
-                            GREEN
+                            OK
                         } else {
-                            Color32::from_rgb(70, 130, 200)
+                            ACCENT
                         }
                     }
-                    Translate::No => GREY,
-                    Translate::Ask => AMBER,
+                    Translate::No => RULE_STRONG,
+                    Translate::Ask => WARN,
                 };
                 if is_sel {
-                    painter.rect_filled(r, CornerRadius::same(2), Color32::from_rgba_unmultiplied(22, 101, 52, 40));
-                    painter.rect_stroke(r, CornerRadius::same(2), Stroke::new(2.0, GREEN), StrokeKind::Outside);
+                    painter.rect_stroke(r, R0, Stroke::new(2.0, INK), StrokeKind::Outside);
                 } else {
-                    painter.rect_stroke(r, CornerRadius::same(2), Stroke::new(0.8, col.gamma_multiply(0.7)), StrokeKind::Outside);
+                    painter.rect_stroke(r, R0, Stroke::new(1.0, col.gamma_multiply(0.55)), StrokeKind::Outside);
                 }
             }
             if resp.clicked() {
@@ -1074,44 +1242,46 @@ impl TdApp {
     }
 
     fn grid(&mut self, ui: &mut egui::Ui) {
+        ui.add_space(4.0);
         ui.horizontal(|ui| {
-            ui.label("🔎");
-            let r = ui.add(egui::TextEdit::singleline(&mut self.filter_text).hint_text(t(self.lang, "filter")).desired_width(180.0));
+            let r = ui.add(egui::TextEdit::singleline(&mut self.filter_text).hint_text(t(self.lang, "filter")).desired_width(200.0));
             let mut changed = r.changed();
             changed |= ui.checkbox(&mut self.only_untranslated, t(self.lang, "only_untranslated")).changed();
             changed |= ui.checkbox(&mut self.show_locked, t(self.lang, "show_locked")).changed();
             if changed {
                 self.rebuild_rows();
             }
-            ui.label(RichText::new(format!("{} {}", self.rows.len(), t(self.lang, "segments"))).color(GREY));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.label(RichText::new(format!("{} {}", self.rows.len(), t(self.lang, "segments"))).small().color(MUTED));
+            });
         });
-        let row_h = 22.0;
+        ui.add_space(2.0);
+        let row_h = 24.0;
         let total_w = ui.available_width();
-        let col_n = 42.0;
+        let col_n = 44.0;
         let col_st = 26.0;
-        let col_m = 46.0;
-        let col_txt = ((total_w - col_n - col_st - col_m - 30.0) / 2.0).max(120.0);
+        let col_m = 44.0;
+        let col_txt = ((total_w - col_n - col_st - col_m - 16.0) / 2.0).max(120.0);
         // header
-        ui.horizontal(|ui| {
-            ui.add_sized([col_n, 18.0], egui::Label::new(RichText::new("#").strong()));
-            ui.add_sized(
-                [col_txt, 18.0],
-                egui::Label::new(
-                    RichText::new(format!("{} ({})", t(self.lang, "source"), self.project.as_ref().map(|p| p.doc.src_lang.clone()).unwrap_or_default()))
-                        .strong(),
-                ),
-            );
-            ui.add_sized(
-                [col_txt, 18.0],
-                egui::Label::new(
-                    RichText::new(format!("{} ({})", t(self.lang, "target"), self.project.as_ref().map(|p| p.doc.tgt_lang.clone()).unwrap_or_default()))
-                        .strong(),
-                ),
-            );
-            ui.add_sized([col_st, 18.0], egui::Label::new(RichText::new("✓").strong()));
-            ui.add_sized([col_m, 18.0], egui::Label::new(RichText::new("%").strong()));
-        });
-        ui.separator();
+        let (hr, _) = ui.allocate_exact_size(Vec2::new(total_w, 22.0), Sense::hover());
+        let hp = ui.painter_at(hr);
+        let cap = |s: String| s.to_uppercase();
+        let src_l = self.project.as_ref().map(|p| p.doc.src_lang.clone()).unwrap_or_default();
+        let tgt_l = self.project.as_ref().map(|p| p.doc.tgt_lang.clone()).unwrap_or_default();
+        let hf = egui::FontId::proportional(10.5);
+        let hy = hr.center().y;
+        hp.text(egui::pos2(hr.left() + 8.0, hy), egui::Align2::LEFT_CENTER, "№", hf.clone(), MUTED);
+        hp.text(egui::pos2(hr.left() + col_n, hy), egui::Align2::LEFT_CENTER, cap(format!("{} · {src_l}", t(self.lang, "source"))), hf.clone(), MUTED);
+        hp.text(
+            egui::pos2(hr.left() + col_n + col_txt, hy),
+            egui::Align2::LEFT_CENTER,
+            cap(format!("{} · {tgt_l}", t(self.lang, "target"))),
+            hf.clone(),
+            MUTED,
+        );
+        hp.text(egui::pos2(hr.left() + col_n + 2.0 * col_txt + 2.0, hy), egui::Align2::LEFT_CENTER, cap(t(self.lang, "st_short").into()), hf.clone(), MUTED);
+        hp.text(egui::pos2(hr.left() + col_n + 2.0 * col_txt + col_st + 4.0, hy), egui::Align2::LEFT_CENTER, "%", hf, MUTED);
+        hp.rect_filled(egui::Rect::from_min_max(egui::pos2(hr.left(), hr.bottom() - 1.0), hr.max), R0, INK);
         let n = self.rows.len();
         let mut clicked: Option<usize> = None;
         let sel = self.selected;
@@ -1119,72 +1289,50 @@ impl TdApp {
         self.scroll_to_selected = false;
         let mut sa = egui::ScrollArea::vertical().id_salt("grid").auto_shrink([false, false]);
         if let Some(i) = scroll_to {
-            let target = (i as f32) * (row_h + ui.spacing().item_spacing.y) - 60.0;
-            sa = sa.vertical_scroll_offset(target.max(0.0));
+            sa = sa.vertical_scroll_offset(((i as f32) * row_h - 60.0).max(0.0));
         }
         sa.show_rows(ui, row_h, n, |ui, range| {
+            ui.spacing_mut().item_spacing.y = 0.0;
             for i in range {
                 let r = self.rows[i];
                 let (Some(b), Some(s)) = (self.block_at(r), self.seg_at(r)) else { continue };
                 let locked = b.translate != Translate::Yes || s.locked;
                 let is_sel = sel == Some(i);
                 let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), row_h), Sense::click());
+                let painter = ui.painter_at(rect);
                 if is_sel {
-                    ui.painter().rect_filled(rect, CornerRadius::same(3), Color32::from_rgb(214, 236, 221));
+                    painter.rect_filled(rect, R0, SELECT);
+                    painter.rect_filled(egui::Rect::from_min_size(rect.min, Vec2::new(3.0, row_h)), R0, INK);
                 } else if resp.hovered() {
-                    ui.painter().rect_filled(rect, CornerRadius::same(3), Color32::from_rgb(238, 243, 240));
+                    painter.rect_filled(rect, R0, FAINT);
                 }
+                painter.rect_filled(egui::Rect::from_min_max(egui::pos2(rect.left(), rect.bottom() - 1.0), rect.max), R0, RULE_LIGHT);
                 let mut x = rect.left();
                 let y = rect.center().y;
                 let font = egui::FontId::proportional(13.5);
-                let painter = ui.painter_at(rect);
-                painter.text(egui::pos2(x + 4.0, y), egui::Align2::LEFT_CENTER, format!("{}", i + 1), egui::FontId::monospace(11.5), GREY);
+                painter.text(egui::pos2(x + 8.0, y), egui::Align2::LEFT_CENTER, format!("{}", i + 1), egui::FontId::monospace(11.5), MUTED);
                 x += col_n;
                 let src = seg::to_display(&s.source);
                 let tgt = s.target.as_deref().map(seg::to_display).unwrap_or_default();
-                let clip_src = egui::Rect::from_min_max(egui::pos2(x, rect.top()), egui::pos2(x + col_txt - 6.0, rect.bottom()));
-                ui.painter_at(clip_src).text(
-                    egui::pos2(x, y),
-                    egui::Align2::LEFT_CENTER,
-                    one_line(&src),
-                    font.clone(),
-                    if locked { GREY } else { Color32::from_rgb(30, 40, 35) },
-                );
+                let clip_src = egui::Rect::from_min_max(egui::pos2(x, rect.top()), egui::pos2(x + col_txt - 12.0, rect.bottom()));
+                ui.painter_at(clip_src).text(egui::pos2(x, y), egui::Align2::LEFT_CENTER, one_line(&src), font.clone(), if locked { MUTED } else { INK });
                 x += col_txt;
-                let clip_tgt = egui::Rect::from_min_max(egui::pos2(x, rect.top()), egui::pos2(x + col_txt - 6.0, rect.bottom()));
-                ui.painter_at(clip_tgt).text(egui::pos2(x, y), egui::Align2::LEFT_CENTER, one_line(&tgt), font.clone(), Color32::from_rgb(15, 60, 35));
+                let clip_tgt = egui::Rect::from_min_max(egui::pos2(x, rect.top()), egui::pos2(x + col_txt - 12.0, rect.bottom()));
+                ui.painter_at(clip_tgt).text(egui::pos2(x, y), egui::Align2::LEFT_CENTER, one_line(&tgt), font.clone(), INK);
                 x += col_txt;
-                let (sym, col) = if locked {
-                    ("🔒", GREY)
-                } else {
-                    match s.status {
-                        SegStatus::NotTranslated => ("○", GREY),
-                        SegStatus::Translated => ("✎", Color32::from_rgb(60, 120, 190)),
-                        SegStatus::Reviewed => ("✔", GREEN),
-                        SegStatus::Approved => ("✔✔", GREEN),
-                        SegStatus::Rejected => ("✖", RED),
-                    }
-                };
-                let sym = if s.note.is_some() && !locked { "⚠" } else { sym };
-                painter.text(
-                    egui::pos2(x + 4.0, y),
-                    egui::Align2::LEFT_CENTER,
-                    sym,
-                    egui::FontId::proportional(13.0),
-                    if s.note.is_some() { AMBER } else { col },
-                );
+                marker(&painter, egui::pos2(x + 8.0, y), seg_marker(s, locked));
                 x += col_st;
                 if let Some(m) = s.match_score {
                     let c = if m >= 100 {
-                        GREEN
+                        OK
                     } else if m >= 85 {
-                        AMBER
+                        WARN
                     } else {
-                        GREY
+                        MUTED
                     };
                     painter.text(egui::pos2(x + 4.0, y), egui::Align2::LEFT_CENTER, format!("{m}"), egui::FontId::monospace(11.5), c);
                 } else if s.origin == Origin::Mt {
-                    painter.text(egui::pos2(x + 4.0, y), egui::Align2::LEFT_CENTER, "MT", egui::FontId::monospace(11.0), GREY);
+                    painter.text(egui::pos2(x + 4.0, y), egui::Align2::LEFT_CENTER, "MT", egui::FontId::monospace(11.0), MUTED);
                 }
                 if resp.clicked() {
                     clicked = Some(i);
@@ -1198,19 +1346,26 @@ impl TdApp {
 
     fn editor_panel(&mut self, ui: &mut egui::Ui) {
         let Some(r) = self.selected_row() else {
-            ui.label(RichText::new(t(self.lang, "drop_hint")).color(GREY));
+            ui.label(RichText::new(t(self.lang, "drop_hint")).color(MUTED));
             return;
         };
         let (Some(b), Some(s)) = (self.block_at(r).cloned(), self.seg_at(r).cloned()) else { return };
         let locked = b.translate != Translate::Yes || s.locked;
+        ui.add_space(6.0);
         ui.horizontal(|ui| {
-            ui.label(RichText::new(format!("#{} · {} · {:?}", self.selected.unwrap_or(0) + 1, s.id, b.kind)).small().color(GREY));
-            ui.label(status_rich(s.status));
+            let (rect, _) = ui.allocate_exact_size(Vec2::new(10.0, 14.0), Sense::hover());
+            marker(ui.painter(), rect.center(), seg_marker(&s, locked));
+            ui.label(status_rich(self.lang, s.status));
+            ui.label(RichText::new(format!("№ {} · {} · {}", self.selected.unwrap_or(0) + 1, kind_short(b.kind), s.id)).small().color(MUTED));
+            if let Some(m) = s.match_score {
+                ui.label(RichText::new(format!("TM {m}%")).small().color(MUTED));
+            }
         });
-        egui::Frame::new().fill(Color32::from_rgb(241, 245, 243)).corner_radius(4).inner_margin(6).show(ui, |ui| {
+        egui::Frame::new().fill(FAINT).stroke(Stroke::new(1.0, RULE)).corner_radius(R0).inner_margin(egui::Margin::symmetric(10, 8)).show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.label(RichText::new(seg::to_display(&s.source)).size(14.5));
+            ui.label(RichText::new(seg::to_display(&s.source)).size(14.5).color(INK2));
         });
+        ui.add_space(2.0);
         let empties: Vec<String> = b.tags.iter().filter(|t| t.kind == TagKind::X).map(|t| t.id.clone()).collect();
         let resp = ui.add_enabled(
             !locked,
@@ -1218,18 +1373,19 @@ impl TdApp {
                 .desired_rows(3)
                 .desired_width(f32::INFINITY)
                 .font(egui::FontId::proportional(14.5))
+                .margin(egui::Margin::symmetric(10, 8))
                 .hint_text(t(self.lang, "target")),
         );
         if resp.changed() {
-            // live tag check
             let m = seg::from_display(&self.editor, &empties);
             let chk = seg::check_tags(&s.source, &m);
             if !chk.is_ok() && !self.editor.is_empty() {
                 self.status = format!("{}: −{:?} +{:?}", t(self.lang, "tags_bad"), chk.missing, chk.extra);
             }
         }
+        ui.add_space(2.0);
         ui.horizontal_wrapped(|ui| {
-            if ui.add_enabled(!locked, egui::Button::new(RichText::new(t(self.lang, "confirm")).color(Color32::WHITE)).fill(GREEN)).clicked() {
+            if ui.add_enabled(!locked, primary(t(self.lang, "confirm"))).clicked() {
                 self.confirm_and_next(SegStatus::Translated);
             }
             if ui.add_enabled(!locked && s.target.is_some(), egui::Button::new(t(self.lang, "reviewed"))).clicked() {
@@ -1242,6 +1398,7 @@ impl TdApp {
             if ui.add_enabled(!locked && s.target.is_some(), egui::Button::new(t(self.lang, "reject"))).clicked() {
                 self.commit_editor_into(Some(SegStatus::Rejected));
             }
+            ui.separator();
             if ui.add_enabled(!locked, egui::Button::new(t(self.lang, "copy_source"))).clicked() {
                 self.editor = seg::to_display(&s.source);
             }
@@ -1318,7 +1475,7 @@ impl TdApp {
         let mut save = false;
         let mut refresh = false;
         let lang = self.lang;
-        egui::Window::new(format!("⚙ {}", t(lang, "settings"))).open(&mut open).default_width(560.0).show(ctx, |ui| {
+        egui::Window::new(t(lang, "settings")).open(&mut open).default_width(560.0).show(ctx, |ui| {
             let s = &mut self.settings;
             egui::Grid::new("settings").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
                 ui.label(t(lang, "provider"));
@@ -1452,9 +1609,9 @@ impl TdApp {
                 s.do_not_translate = dnt.lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect();
             }
             ui.separator();
-            ui.label(RichText::new(t(lang, "provider_sees")).small().color(GREY));
+            ui.label(RichText::new(t(lang, "provider_sees")).small().color(MUTED));
             ui.horizontal(|ui| {
-                if ui.button(RichText::new("💾 OK").strong()).clicked() {
+                if ui.add(primary("OK")).clicked() {
                     save = true;
                 }
             });
@@ -1486,7 +1643,7 @@ impl TdApp {
         let gl = store.glossaries().unwrap_or_default();
         let mut changed_sel = false;
         let mut msg: Option<String> = None;
-        egui::Window::new(format!("📚 {}", t(lang, "glossaries"))).open(&mut open).default_size([860.0, 560.0]).show(ctx, |ui| {
+        egui::Window::new(t(lang, "glossaries")).open(&mut open).default_size([860.0, 560.0]).show(ctx, |ui| {
             ui.columns(2, |cols| {
                 let ui = &mut cols[0];
                 ui.label(RichText::new(t(lang, "use_glossaries")).strong());
@@ -1503,7 +1660,7 @@ impl TdApp {
                                 changed_sel = true;
                             }
                             if let Some(pos) = self.settings.glossaries.iter().position(|x| *x == g.id) {
-                                ui.label(RichText::new(format!("{}", pos + 1)).strong().color(GREEN));
+                                ui.label(RichText::new(format!("{}", pos + 1)).strong().color(OK));
                                 if ui.small_button("▲").clicked() && pos > 0 {
                                     self.settings.glossaries.swap(pos, pos - 1);
                                     changed_sel = true;
@@ -1547,13 +1704,13 @@ impl TdApp {
                             self.gui_glossary.selected = Some(id);
                             self.gui_glossary.new_name.clear();
                         }
-                        Err(e) => msg = Some(format!("⚠ {e}")),
+                        Err(e) => msg = Some(format!("{}: {e}", t(lang, "error"))),
                     }
                 }
                 if let Ok((_, conflicts)) = store.merge(&self.settings.glossaries, &[]) {
                     if !conflicts.is_empty() {
                         ui.separator();
-                        ui.label(RichText::new(t(lang, "conflicts")).strong().color(AMBER));
+                        ui.label(RichText::new(t(lang, "conflicts")).strong().color(WARN));
                         for c in conflicts.iter().take(20) {
                             ui.label(format!("{}: «{}» ({}) ↔ «{}» ({})", c.src, c.a, c.a_from, c.b, c.b_from));
                         }
@@ -1567,7 +1724,7 @@ impl TdApp {
                         if let Some(f) = rfd::FileDialog::new().add_filter("CSV/TSV", &["csv", "tsv", "txt"]).pick_file() {
                             msg = Some(match std::fs::read_to_string(&f).map_err(anyhow::Error::from).and_then(|s| store.import_csv(gid, &s, "user:gui")) {
                                 Ok(n) => format!("{n} terms imported"),
-                                Err(e) => format!("⚠ {e}"),
+                                Err(e) => format!("{}: {e}", t(lang, "error")),
                             });
                         }
                     }
@@ -1612,7 +1769,7 @@ impl TdApp {
                         for tr in store.terms(gid).unwrap_or_default() {
                             ui.label(&tr.src);
                             ui.label(&tr.tgt);
-                            let col = if tr.status == "verified" { GREEN } else { AMBER };
+                            let col = if tr.status == "verified" { OK } else { WARN };
                             let r =
                                 ui.label(RichText::new(if tr.status == "verified" { t(lang, "verified") } else { t(lang, "unverified") }).color(col).small());
                             if let Some(u) = &tr.source_url {
@@ -1642,19 +1799,15 @@ impl TdApp {
             self.show_qa = false;
             return;
         };
-        egui::Window::new(format!("✓ {}", t(lang, "qa_report"))).open(&mut open).default_size([720.0, 480.0]).show(ctx, |ui| {
+        egui::Window::new(t(lang, "qa_report")).open(&mut open).default_size([720.0, 480.0]).show(ctx, |ui| {
             ui.horizontal(|ui| {
-                let col = if r.passed() { GREEN } else { RED };
+                let col = if r.passed() { OK } else { BAD };
                 ui.label(RichText::new(&r.status).strong().size(18.0).color(col));
                 for (k, v) in &r.gates {
-                    ui.label(RichText::new(format!("{k} {v}")).small().background_color(if v == "PASS" {
-                        GREEN_LIGHT
-                    } else {
-                        Color32::from_rgb(253, 226, 225)
-                    }));
+                    ui.label(RichText::new(format!("{k} {v}")).small().monospace().color(if v == "PASS" { OK } else { BAD }));
                 }
             });
-            ui.label(RichText::new(r.soft.iter().map(|(k, v)| format!("{k}: {v}")).collect::<Vec<_>>().join(" · ")).small().color(GREY));
+            ui.label(RichText::new(r.soft.iter().map(|(k, v)| format!("{k}: {v}")).collect::<Vec<_>>().join(" · ")).small().color(MUTED));
             if let Some(out) = &self.last_output {
                 ui.horizontal(|ui| {
                     if ui.button(t(lang, "open_file")).clicked() {
@@ -1676,7 +1829,7 @@ impl TdApp {
             egui::ScrollArea::vertical().show(ui, |ui| {
                 for i in &r.issues {
                     ui.horizontal(|ui| {
-                        let col = if i.severity == qa::Severity::Error { RED } else { AMBER };
+                        let col = if i.severity == qa::Severity::Error { BAD } else { WARN };
                         ui.label(RichText::new(&i.gate).color(col).strong());
                         if let Some(s) = &i.segment {
                             if ui.link(s).clicked() {
@@ -1705,11 +1858,11 @@ impl TdApp {
         let mut open = self.show_history;
         let lang = self.lang;
         let Some(store) = &self.store else { return };
-        egui::Window::new(format!("🕓 {}", t(lang, "events"))).open(&mut open).default_size([760.0, 460.0]).show(ctx, |ui| {
+        egui::Window::new(t(lang, "events")).open(&mut open).default_size([760.0, 460.0]).show(ctx, |ui| {
             match store.verify_chain() {
-                Ok(None) => ui.colored_label(GREEN, t(lang, "chain_ok")),
-                Ok(Some(id)) => ui.colored_label(RED, format!("{} {id}", t(lang, "chain_bad"))),
-                Err(e) => ui.colored_label(RED, e.to_string()),
+                Ok(None) => ui.colored_label(OK, t(lang, "chain_ok")),
+                Ok(Some(id)) => ui.colored_label(BAD, format!("{} {id}", t(lang, "chain_bad"))),
+                Err(e) => ui.colored_label(BAD, e.to_string()),
             };
             ui.separator();
             ui.label(RichText::new("Jobs").strong());
@@ -1755,13 +1908,16 @@ impl TdApp {
     fn about_window(&mut self, ctx: &egui::Context) {
         let mut open = self.show_about;
         egui::Window::new("td.cat").open(&mut open).resizable(false).show(ctx, |ui| {
-            ui.label(RichText::new(format!("td.cat {}", env!("CARGO_PKG_VERSION"))).strong().size(18.0).color(GREEN));
+            if let Some(m) = &self.mark {
+                ui.add(egui::Image::from_texture(egui::load::SizedTexture::new(m.id(), Vec2::new(48.0, 64.0))));
+            }
+            ui.label(RichText::new(format!("td.cat {}", env!("CARGO_PKG_VERSION"))).strong().size(18.0).color(INK));
             ui.label("Layout-preserving CAT translator for PDF, DOCX and PPTX.");
             ui.label("Перекладач PDF, DOCX і PPTX зі збереженням верстки.");
             ui.label(format!("PDFium: {}", self.engine.as_ref().map(|e| e.library_path.clone()).unwrap_or_else(|| "—".into())));
             ui.label(format!("DB: {}", Store::default_path().display()));
             ui.hyperlink_to("github.com/yevheniikhan/td.cat", "https://github.com/yevheniikhan/td.cat");
-            ui.label(RichText::new("MIT OR Apache-2.0").small().color(GREY));
+            ui.label(RichText::new("MIT OR Apache-2.0").small().color(MUTED));
         });
         self.show_about = open;
     }
@@ -1779,7 +1935,7 @@ impl eframe::App for TdApp {
         self.hotkeys(&ctx);
 
         egui::Panel::top("cmd")
-            .frame(egui::Frame::side_top_panel(&ctx.global_style()).inner_margin(egui::Margin::symmetric(10, 6)))
+            .frame(egui::Frame::new().fill(SHEET).stroke(Stroke::new(1.0, RULE)).inner_margin(egui::Margin::symmetric(12, 8)))
             .show(ui, |ui| self.command_bar(ui));
         egui::Panel::bottom("status").show(ui, |ui| {
             ui.horizontal(|ui| {
@@ -1788,10 +1944,11 @@ impl eframe::App for TdApp {
                     ui.label(b);
                     let (d, n) = self.progress;
                     if n > 0 {
-                        ui.add(egui::ProgressBar::new(d as f32 / n as f32).desired_width(220.0).text(format!("{d}/{n}")));
+                        ui.add(egui::ProgressBar::new(d as f32 / n as f32).desired_width(200.0).desired_height(6.0).fill(INK).corner_radius(R0));
+                        ui.label(RichText::new(format!("{d}/{n}")).small().monospace().color(MUTED));
                     }
                 }
-                ui.label(RichText::new(&self.status).small());
+                ui.label(RichText::new(&self.status).small().color(INK2));
             });
         });
         if self.project.is_some() || self.busy.is_some() {
@@ -1806,16 +1963,22 @@ impl eframe::App for TdApp {
         egui::CentralPanel::default().show(ui, |ui| {
             if self.project.is_none() {
                 ui.vertical_centered(|ui| {
-                    ui.add_space(ui.available_height() * 0.3);
-                    ui.label(RichText::new("td.cat").size(42.0).strong().color(GREEN));
-                    ui.label(RichText::new(t(self.lang, "drop_hint")).size(16.0).color(GREY));
-                    ui.add_space(12.0);
-                    if self.busy.is_none() && ui.button(RichText::new(format!("📂 {}", t(self.lang, "open"))).size(16.0)).clicked() {
+                    ui.add_space(ui.available_height() * 0.22);
+                    if let Some(m) = &self.mark {
+                        ui.add(egui::Image::from_texture(egui::load::SizedTexture::new(m.id(), Vec2::new(105.0, 140.0))));
+                    }
+                    ui.add_space(10.0);
+                    ui.label(RichText::new("td.cat").size(34.0).strong().color(INK));
+                    ui.label(RichText::new(t(self.lang, "tagline")).size(14.0).color(INK2));
+                    ui.add_space(18.0);
+                    if self.busy.is_none() && ui.add(primary(t(self.lang, "open")).min_size(Vec2::new(180.0, 32.0))).clicked() {
                         self.open_dialog();
                     }
+                    ui.add_space(8.0);
+                    ui.label(RichText::new(t(self.lang, "drop_hint")).small().color(MUTED));
                     if self.engine.is_none() {
-                        ui.add_space(8.0);
-                        ui.label(RichText::new(t(self.lang, "pdfium_missing")).color(AMBER));
+                        ui.add_space(14.0);
+                        ui.label(RichText::new(t(self.lang, "pdfium_missing")).small().color(WARN));
                     }
                 });
                 return;
@@ -1872,15 +2035,15 @@ fn env_hint(k: &str) -> &'static str {
     }
 }
 
-fn status_rich(s: SegStatus) -> RichText {
-    let (txt, col) = match s {
-        SegStatus::NotTranslated => ("not translated", GREY),
-        SegStatus::Translated => ("translated", Color32::from_rgb(60, 120, 190)),
-        SegStatus::Reviewed => ("reviewed", GREEN),
-        SegStatus::Approved => ("approved", GREEN),
-        SegStatus::Rejected => ("rejected", RED),
+fn status_rich(lang: Lang, s: SegStatus) -> RichText {
+    let (k, col) = match s {
+        SegStatus::NotTranslated => ("st_not", MUTED),
+        SegStatus::Translated => ("st_tr", ACCENT),
+        SegStatus::Reviewed => ("st_rev", OK),
+        SegStatus::Approved => ("st_app", INK),
+        SegStatus::Rejected => ("st_rej", BAD),
     };
-    RichText::new(txt).color(col).strong()
+    RichText::new(t(lang, k)).color(col).strong()
 }
 
 fn kind_short(k: BlockKind) -> &'static str {

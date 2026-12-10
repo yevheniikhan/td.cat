@@ -542,6 +542,138 @@ impl Llm {
     }
 }
 
+/// A line of text recognised on a page image (pixels, top-left origin).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct OcrLine {
+    pub text: String,
+    pub bbox: [f32; 4],
+    #[serde(default)]
+    pub conf: f32,
+}
+
+impl Llm {
+    /// One request with an image (PNG) attached; returns the model's text answer.
+    pub fn call_vision(&self, system: &str, user: &str, png: &[u8]) -> Result<String> {
+        use base64::Engine as _;
+        let b64 = base64::engine::general_purpose::STANDARD.encode(png);
+        let c = client();
+        match self.api {
+            LlmApi::Gemini => {
+                let model = if self.model.starts_with("models/") { self.model.clone() } else { format!("models/{}", self.model) };
+                let body = json!({
+                    "systemInstruction": {"parts": [{"text": system}]},
+                    "contents": [{"role": "user", "parts": [{"inline_data": {"mime_type": "image/png", "data": b64}}, {"text": user}]}],
+                    "generationConfig": {"temperature": 0.0, "responseMimeType": "application/json"}
+                });
+                let r = c.post(format!("{}/v1beta/{model}:generateContent", self.base)).header("x-goog-api-key", &self.key).json(&body).send()?;
+                let st = r.status();
+                let v: Value = r.json().unwrap_or(Value::Null);
+                if !st.is_success() {
+                    bail!("Gemini HTTP {st}: {}", v["error"]["message"].as_str().unwrap_or(""));
+                }
+                Ok(v["candidates"][0]["content"]["parts"]
+                    .as_array()
+                    .map(|p| p.iter().filter_map(|x| x["text"].as_str()).collect::<String>())
+                    .unwrap_or_default())
+            }
+            LlmApi::Claude => {
+                let body = json!({
+                    "model": self.model, "max_tokens": 8192, "system": system,
+                    "messages": [{"role": "user", "content": [
+                        {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": b64}},
+                        {"type": "text", "text": user}]}]
+                });
+                let r =
+                    c.post(format!("{}/v1/messages", self.base)).header("x-api-key", &self.key).header("anthropic-version", "2023-06-01").json(&body).send()?;
+                let st = r.status();
+                let v: Value = r.json().unwrap_or(Value::Null);
+                if !st.is_success() {
+                    bail!("Claude HTTP {st}: {}", v["error"]["message"].as_str().unwrap_or(""));
+                }
+                Ok(v["content"].as_array().map(|p| p.iter().filter_map(|x| x["text"].as_str()).collect::<String>()).unwrap_or_default())
+            }
+            LlmApi::Ollama => {
+                let body = json!({
+                    "model": self.model, "stream": false, "format": "json", "options": {"temperature": 0.0},
+                    "messages": [{"role": "system", "content": system}, {"role": "user", "content": user, "images": [b64]}]
+                });
+                let r = c.post(format!("{}/api/chat", self.base)).json(&body).send()?;
+                let st = r.status();
+                let v: Value = r.json().unwrap_or(Value::Null);
+                if !st.is_success() {
+                    bail!("Ollama HTTP {st}: {}", v["error"].as_str().unwrap_or(""));
+                }
+                Ok(v["message"]["content"].as_str().unwrap_or("").to_string())
+            }
+            LlmApi::OpenAi => {
+                let body = json!({
+                    "model": self.model, "temperature": 0.0, "response_format": {"type": "json_object"},
+                    "messages": [{"role": "system", "content": system}, {"role": "user", "content": [
+                        {"type": "image_url", "image_url": {"url": format!("data:image/png;base64,{b64}")}},
+                        {"type": "text", "text": user}]}]
+                });
+                let mut rq = c.post(format!("{}/v1/chat/completions", self.base)).json(&body);
+                if !self.key.is_empty() {
+                    rq = rq.bearer_auth(&self.key);
+                }
+                let r = rq.send()?;
+                let st = r.status();
+                let v: Value = r.json().unwrap_or(Value::Null);
+                if !st.is_success() {
+                    bail!("OpenAI-compatible HTTP {st}: {}", v["error"]["message"].as_str().unwrap_or(""));
+                }
+                Ok(v["choices"][0]["message"]["content"].as_str().unwrap_or("").to_string())
+            }
+        }
+    }
+}
+
+fn vision_llm(cfg: &ProviderConfig) -> Result<Llm> {
+    let api = match cfg.kind.as_str() {
+        "gemini" => LlmApi::Gemini,
+        "claude" => LlmApi::Claude,
+        "ollama" => LlmApi::Ollama,
+        "openai" => LlmApi::OpenAi,
+        other => bail!("{other} has no vision model; choose gemini, claude, ollama or openai"),
+    };
+    Llm::new(cfg, api)
+}
+
+/// OCR with a vision model: lines of text with pixel boxes.
+pub fn vision_ocr(cfg: &ProviderConfig, png: &[u8], width_px: u32, height_px: u32, lang_hint: &str) -> Result<Vec<OcrLine>> {
+    let llm = vision_llm(cfg)?;
+    let system = "You are an OCR engine. Transcribe every line of text on the page image exactly as printed (no translation, \
+                  no correction). Return JSON {\"lines\": [{\"text\": \"...\", \"bbox\": [x0, y0, x1, y1]}]} with pixel \
+                  coordinates (origin top-left), one entry per printed line, in reading order.";
+    let user = format!("Image size: {width_px}×{height_px} px. Expected language: {}. Return JSON only.", language_name(lang_hint));
+    let answer = llm.call_vision(system, &user, png)?;
+    let start = answer.find('{').unwrap_or(0);
+    let end = answer.rfind('}').map(|e| e + 1).unwrap_or(answer.len());
+    let v: Value = serde_json::from_str(&answer[start..end]).map_err(|e| anyhow::anyhow!("vision OCR: bad JSON ({e})"))?;
+    let mut out = vec![];
+    for l in v["lines"].as_array().cloned().unwrap_or_default() {
+        let text = l["text"].as_str().unwrap_or("").trim().to_string();
+        let b: Vec<f32> = l["bbox"].as_array().map(|a| a.iter().filter_map(|x| x.as_f64()).map(|x| x as f32).collect()).unwrap_or_default();
+        if !text.is_empty() && b.len() == 4 {
+            out.push(OcrLine { text, bbox: [b[0], b[1], b[2], b[3]], conf: 0.8 });
+        }
+    }
+    Ok(out)
+}
+
+/// Visual QA verdict (concept, layer 14 "VLM"): compare original and translated renders of a page.
+pub fn vision_verdict(cfg: &ProviderConfig, side_by_side_png: &[u8]) -> Result<Value> {
+    let llm = vision_llm(cfg)?;
+    let system = "You check translated document layouts. The image shows the ORIGINAL page on the left and the TRANSLATED page \
+                  on the right. Report layout defects of the translation only: overlapping or clipped text, text outside its box, \
+                  missing elements, wrong colours, unreadable size, untranslated text. Return JSON {\"ok\": bool, \"issues\": \
+                  [{\"what\": \"...\", \"where\": \"...\", \"severity\": \"error|warning\"}]}.";
+    let answer = llm.call_vision(system, "Check the right page against the left one. JSON only.", side_by_side_png)?;
+    let start = answer.find('{').unwrap_or(0);
+    let end = answer.rfind('}').map(|e| e + 1).unwrap_or(answer.len());
+    Ok(serde_json::from_str(&answer[start..end]).unwrap_or(json!({"ok": true, "issues": [], "raw": answer})))
+}
+
 impl Provider for Llm {
     fn name(&self) -> String {
         let k = match self.api {

@@ -26,6 +26,8 @@ pub use tdcat_pdf as pdf;
 pub use tdcat_providers as providers;
 pub use tdcat_qa as qa;
 pub use tdcat_rebuild as rebuild;
+
+pub mod ocr;
 pub use tdcat_store as store;
 
 /// User settings (stored as JSON next to the database).
@@ -53,6 +55,8 @@ pub struct Settings {
     pub translate_ask_blocks: bool,
     pub ui_lang: String,
     pub pdfium_dir: String,
+    /// OCR for scanned PDF pages: auto | windows | tesseract | vision | off
+    pub ocr: String,
 }
 
 impl Default for Settings {
@@ -72,6 +76,7 @@ impl Default for Settings {
             translate_ask_blocks: false,
             ui_lang: "uk".into(),
             pdfium_dir: String::new(),
+            ocr: "auto".into(),
         }
     }
 }
@@ -141,7 +146,15 @@ impl Project {
                 }
             }
         }
-        Ok(Project { path: path.to_path_buf(), original, doc, head: None })
+        let mut p = Project { path: path.to_path_buf(), original, doc, head: None };
+        if let (DocKind::Pdf, Some(e)) = (kind, engine) {
+            if settings.ocr != "off" && p.doc.meta.iter().any(|(k, v)| k.ends_with(":scan") && v == "true") {
+                if let Err(err) = ocr::ocr_project(&mut p, e, &settings.ocr, settings, |_, _| {}) {
+                    p.doc.meta.insert("ocr:error".into(), err.to_string());
+                }
+            }
+        }
+        Ok(p)
     }
 
     pub fn save_project(&self, path: &Path) -> Result<()> {
@@ -498,6 +511,9 @@ pub const EXPORT_FORMATS: &[(&str, &str)] = &[
     ("png", "PNG per page"),
     ("jpg", "JPEG per page"),
     ("typ", "Typst source"),
+    ("pdf-ocr", "PDF, searchable original (invisible OCR text layer)"),
+    ("pdf-x", "PDF/X-3, CMYK for print (Ghostscript)"),
+    ("pdf-cmyk", "PDF, CMYK (Ghostscript)"),
 ];
 
 /// Produce one output format from the same IR (concept: "three outputs from one IR").
@@ -533,6 +549,27 @@ pub fn export_as(p: &Project, fmt: &str, out: &Path, engine: Option<&pdf::PdfEng
             } else {
                 rebuild::fixed::render_pptx_fixed(&p.doc, e, &p.original, &fonts)?
             };
+            write(out, &b)
+        }
+        "pdf-x" | "pdf-cmyk" => {
+            // Translated PDF (A or B by the project mode) → CMYK through Ghostscript.
+            let e = need_engine()?;
+            let src = match (p.doc.kind, p.doc.mode) {
+                (DocKind::Pdf, Mode::B) => e.assemble_overlay(&p.original, &p.doc, &overlay_fonts(settings)?)?.0,
+                _ => rebuild_pdf(p, engine, settings)?.pdf,
+            };
+            let tmp = std::env::temp_dir().join(format!("tdcat-rgb-{}.pdf", std::process::id()));
+            std::fs::write(&tmp, &src)?;
+            let r = pdf::prepress::to_cmyk(&tmp, out, fmt == "pdf-x");
+            let _ = std::fs::remove_file(&tmp);
+            r?;
+            Ok(vec![out.to_path_buf()])
+        }
+        "pdf-ocr" => {
+            if !p.doc.meta.keys().any(|k| k.ends_with(":ocr")) {
+                bail!("no OCR text in this document (no scanned pages, or OCR is off)");
+            }
+            let b = need_engine()?.add_invisible_text(&p.original, &p.doc, &overlay_fonts(settings)?)?;
             write(out, &b)
         }
         "png" | "jpg" => {

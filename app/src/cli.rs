@@ -16,6 +16,9 @@ pub struct Cli {
     /// Directory with pdfium.dll / libpdfium.so
     #[arg(long, global = true)]
     pdfium: Option<PathBuf>,
+    /// OCR for scanned PDF pages: auto | windows | tesseract | vision | off
+    #[arg(long, global = true)]
+    ocr: Option<String>,
     #[command(subcommand)]
     cmd: Option<Cmd>,
 }
@@ -131,6 +134,15 @@ enum Cmd {
         #[arg(long)]
         base_url: Option<String>,
     },
+    /// Prepress: preflight report (fonts, image resolution, colour, boxes); optionally add bleed
+    Preflight {
+        file: PathBuf,
+        /// Write a copy with this much bleed (mm) and TrimBox/BleedBox set
+        #[arg(long)]
+        bleed: Option<f32>,
+        #[arg(short, long)]
+        out: Option<PathBuf>,
+    },
     /// Render a PDF page to PNG (preview / visual QA)
     Render {
         file: PathBuf,
@@ -244,6 +256,9 @@ fn output_name(base: &std::path::Path, fmt: &str) -> PathBuf {
         "png" => format!("{stem}.png"),
         "jpg" => format!("{stem}.jpg"),
         "typ" => format!("{stem}.typ"),
+        "pdf-ocr" => format!("{stem}.searchable.pdf"),
+        "pdf-x" => format!("{stem}.pdfx.pdf"),
+        "pdf-cmyk" => format!("{stem}.cmyk.pdf"),
         other => format!("{stem}.{other}"),
     };
     base.with_file_name(name)
@@ -269,6 +284,9 @@ fn run(cli: Cli) -> Result<()> {
         std::env::set_var("TDCAT_DB", db);
     }
     let mut settings = Settings::load();
+    if let Some(o) = &cli.ocr {
+        settings.ocr = o.clone();
+    }
     let Some(cmd) = cli.cmd else {
         crate::gui::run();
         return Ok(());
@@ -310,8 +328,8 @@ fn run(cli: Cli) -> Result<()> {
                 }
             }
             for (k, v) in &p.doc.meta {
-                if k.ends_with(":scan") {
-                    println!("  note: {k} = {v} (scanned page: OCR is on the roadmap)");
+                if k.ends_with(":scan") || k.ends_with(":ocr") || k.starts_with("ocr:") || k.starts_with("pdf:") {
+                    println!("  note: {k} = {v}");
                 }
             }
         }
@@ -417,6 +435,21 @@ fn run(cli: Cli) -> Result<()> {
                 for f in core::export_as(&p, &fmt, &out, e.as_ref(), &settings, 150.0)? {
                     println!("also: {}", f.display());
                 }
+            }
+        }
+        Cmd::Preflight { file, bleed, out } => {
+            let e = engine(cli.pdfium.as_deref(), &settings).ok_or_else(|| anyhow::anyhow!("preflight needs PDFium"))?;
+            let bytes = std::fs::read(&file)?;
+            let r = tdcat_core::pdf::prepress::preflight(&e, &bytes)?;
+            println!("{}", serde_json::to_string_pretty(&r)?);
+            println!(
+                "Ghostscript: {}",
+                tdcat_core::pdf::prepress::ghostscript().map(|p| p.display().to_string()).unwrap_or_else(|| "not found (CMYK/PDF-X export unavailable)".into())
+            );
+            if let Some(mm) = bleed {
+                let out = out.unwrap_or_else(|| file.with_extension("bleed.pdf"));
+                std::fs::write(&out, tdcat_core::pdf::prepress::add_bleed(&bytes, mm)?)?;
+                println!("bleed {mm} mm: {}", out.display());
             }
         }
         Cmd::Rebuild { file, format, out, dpi, from, to } => {

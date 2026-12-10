@@ -25,6 +25,7 @@ use tdcat_segment as seg;
 pub mod fonts;
 pub mod layout;
 pub mod meta;
+pub mod prepress;
 
 pub use fonts::FontSet;
 
@@ -422,6 +423,14 @@ impl PdfEngine {
                 let align = layout::detect_alignment(&b.lines, &bbox);
                 let _ = pitch;
                 let Some((fit, sx)) = fits.get(&b.id).cloned() else { continue };
+                if let Some(hex) = b.locator.strip_prefix("ocr:") {
+                    // Scanned page: paint the background colour over the source text first.
+                    let v = u32::from_str_radix(hex, 16).unwrap_or(0xFFFFFF);
+                    let bg = PdfColor::new((v >> 16) as u8, (v >> 8) as u8, v as u8, 255);
+                    let pad = 1.5;
+                    let r = PdfRect::new_from_values(h - bbox[3] - pad, bbox[0] - pad, h - bbox[1] + pad, bbox[2] + pad);
+                    page.objects_mut().create_path_object_rect(r, None, None, Some(bg))?;
+                }
                 // Centred / right-aligned text stays in the original box.
                 let bbox = if align == layout::Align::Left { [bbox[0], bbox[1], bbox[0] + fit.width, bbox[3]] } else { bbox };
                 let color = match &st.color {
@@ -1077,3 +1086,190 @@ fn classify(pages: &mut [Vec<RawBlock>], meta: &[(f32, f32, Vec<Span>, bool)]) {
 
 #[cfg(test)]
 mod tests;
+
+// ----------------------------------------------------------------------------------------
+// Scans: OCR text as blocks (concept, layer 4 "скани")
+// ----------------------------------------------------------------------------------------
+
+/// A line recognised by OCR, in page points (top-left origin).
+#[derive(Clone, Debug)]
+pub struct OcrText {
+    pub text: String,
+    pub bbox: [f32; 4],
+    pub conf: f32,
+}
+
+fn median(v: &mut [u8]) -> u8 {
+    if v.is_empty() {
+        return 255;
+    }
+    v.sort_unstable();
+    v[v.len() / 2]
+}
+
+/// Background (around the box) and ink (inside, farthest from the background) colours.
+fn sample_colours(img: &image::RgbaImage, px: [u32; 4]) -> ([u8; 3], [u8; 3]) {
+    let (w, h) = img.dimensions();
+    let [x0, y0, x1, y1] = [px[0].min(w - 1), px[1].min(h - 1), px[2].min(w - 1), px[3].min(h - 1)];
+    let mut ch: [Vec<u8>; 3] = [vec![], vec![], vec![]];
+    let mut push = |x: u32, y: u32| {
+        let p = img.get_pixel(x.min(w - 1), y.min(h - 1));
+        for c in 0..3 {
+            ch[c].push(p[c]);
+        }
+    };
+    let (ex0, ey0, ex1, ey1) = (x0.saturating_sub(3), y0.saturating_sub(3), (x1 + 3).min(w - 1), (y1 + 3).min(h - 1));
+    for x in (ex0..=ex1).step_by(2) {
+        push(x, ey0);
+        push(x, ey1);
+    }
+    for y in (ey0..=ey1).step_by(2) {
+        push(ex0, y);
+        push(ex1, y);
+    }
+    let bg = [median(&mut ch[0]), median(&mut ch[1]), median(&mut ch[2])];
+    let mut inside: Vec<(u32, [u8; 3])> = vec![];
+    for y in (y0..=y1).step_by(1) {
+        for x in (x0..=x1).step_by(2) {
+            let p = img.get_pixel(x, y);
+            let d = (0..3).map(|c| (p[c] as i32 - bg[c] as i32).unsigned_abs()).sum::<u32>();
+            inside.push((d, [p[0], p[1], p[2]]));
+        }
+    }
+    inside.sort_by(|a, b| b.0.cmp(&a.0));
+    let n = (inside.len() / 10).max(1).min(inside.len());
+    let ink = if n == 0 {
+        [0, 0, 0]
+    } else {
+        let s = inside[..n].iter().fold([0u32; 3], |a, (_, p)| [a[0] + p[0] as u32, a[1] + p[1] as u32, a[2] + p[2] as u32]);
+        [(s[0] / n as u32) as u8, (s[1] / n as u32) as u8, (s[2] / n as u32) as u8]
+    };
+    (bg, ink)
+}
+
+/// Add OCR lines of a scanned page as translatable blocks. Their locator `ocr:RRGGBB` carries
+/// the background colour the overlay paints over the scanned text before typesetting.
+/// Returns the number of blocks added.
+pub fn add_ocr_blocks(doc: &mut Document, page: usize, lines: &[OcrText], img: &image::RgbaImage, dpi: f32, engine: &str) -> usize {
+    let name = format!("page:{page}");
+    let Some(pi) = doc.parts.iter().position(|p| p.name == name) else { return 0 };
+    let k = dpi / 72.0;
+    let spans: Vec<Span> = lines
+        .iter()
+        .filter(|l| l.text.chars().any(|c| c.is_alphanumeric()))
+        .map(|l| {
+            let h = (l.bbox[3] - l.bbox[1]).max(1.0);
+            let px = [(l.bbox[0] * k) as u32, (l.bbox[1] * k) as u32, (l.bbox[2] * k) as u32, (l.bbox[3] * k) as u32];
+            let (_, ink) = sample_colours(img, px);
+            Span {
+                obj: usize::MAX,
+                text: l.text.clone(),
+                x0: l.bbox[0],
+                x1: l.bbox[2],
+                y0: l.bbox[1],
+                y1: l.bbox[3],
+                size: (h * 0.8).max(4.0),
+                base_y: l.bbox[3] - h * 0.2,
+                rotated: false,
+                font: "OCR".into(),
+                bold: false,
+                italic: false,
+                color: Color::Rgb(ink[0], ink[1], ink[2]),
+            }
+        })
+        .collect();
+    if spans.is_empty() {
+        return 0;
+    }
+    let mut sizes: Vec<f32> = spans.iter().map(|s| s.size).collect();
+    sizes.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    let body = sizes[sizes.len() / 2];
+    let conf = lines.iter().map(|l| l.conf).sum::<f32>() / lines.len().max(1) as f32;
+    let raw = group_blocks(&spans);
+    let start = doc.parts[pi].blocks.len();
+    let mut out = vec![];
+    for (bi, rb) in raw.into_iter().enumerate() {
+        let dom = rb.dominant();
+        let bb = rb.bbox();
+        let px = [(bb[0] * k) as u32, (bb[1] * k) as u32, (bb[2] * k) as u32, (bb[3] * k) as u32];
+        let (bg, _) = sample_colours(img, px);
+        let style_id = doc.intern_style(Style {
+            font_family: Some(if dom.size > body * 1.3 { "OCR-Bold".into() } else { "OCR".into() }),
+            size_pt: Some((dom.size * 10.0).round() / 10.0),
+            bold: dom.size > body * 1.3,
+            color: Some(dom.color.clone()),
+            ..Default::default()
+        });
+        let text = rb.text();
+        let anchor = format!("{name}#ocr:{bi}");
+        let segments = seg::split_sentences(&seg::escape(&text))
+            .into_iter()
+            .enumerate()
+            .map(|(i, s)| {
+                let mut sg = Segment::new(&format!("{anchor}#{i}"), s);
+                if !seg::plain_text(&sg.source).chars().any(|c| c.is_alphabetic()) {
+                    sg.locked = true;
+                }
+                sg
+            })
+            .collect::<Vec<_>>();
+        let has_letters = text.chars().filter(|c| c.is_alphabetic()).count() >= 2;
+        out.push(Block {
+            id: short_hash(&anchor),
+            kind: if dom.size > body * 1.3 && rb.lines.len() <= 2 { BlockKind::Heading } else { BlockKind::Paragraph },
+            ord: (start + bi) as u32,
+            bbox: Some(bb),
+            z: u32::MAX,
+            translate: if has_letters { Translate::Yes } else { Translate::No },
+            why: Some(format!("OCR ({engine}, confidence {:.0} %)", conf * 100.0)),
+            lock_hash: None,
+            style: Some(style_id.clone()),
+            tags: vec![],
+            segments,
+            lines: rb.lines.iter().map(|l| Line { bbox: l.bbox(), baseline: l.baseline(), text: l.text(), style: style_id.clone() }).collect(),
+            locator: format!("ocr:{:02X}{:02X}{:02X}", bg[0], bg[1], bg[2]),
+            joiner: " ".into(),
+            cell: None,
+            level: None,
+        });
+    }
+    let n = out.len();
+    doc.parts[pi].blocks.extend(out);
+    doc.meta.insert(format!("page:{page}:ocr"), engine.into());
+    n
+}
+
+impl PdfEngine {
+    /// Searchable PDF: the original pages plus an invisible text layer with the OCR text
+    /// (source language), so scans can be searched and copied.
+    pub fn add_invisible_text(&self, bytes: &[u8], doc: &Document, fonts: &FontSet) -> Result<Vec<u8>> {
+        let mut pdf = self.pdfium.load_pdf_from_byte_slice(bytes, None)?;
+        let face = fonts.pick(&Style::default());
+        let token = pdf.fonts_mut().load_true_type_from_bytes(&face.bytes, true)?;
+        for part in doc.parts.iter().filter(|p| p.kind == PartKind::Page) {
+            let pno: usize = part.name.trim_start_matches("page:").parse().unwrap_or(0);
+            let h = part.height.unwrap_or(842.0);
+            let mut page = pdf.pages().get(pno as PdfPageIndex)?;
+            for b in part.blocks.iter().filter(|b| b.locator.starts_with("ocr:")) {
+                for l in &b.lines {
+                    let size = ((l.bbox[3] - l.bbox[1]) * 0.8).max(4.0);
+                    let natural = face.measure(&l.text, size).max(1.0);
+                    let sx = ((l.bbox[2] - l.bbox[0]) / natural).clamp(0.2, 5.0);
+                    let mut obj = page.objects_mut().create_text_object(
+                        PdfPoints::new(l.bbox[0] / sx),
+                        PdfPoints::new(h - l.baseline),
+                        &l.text,
+                        token,
+                        PdfPoints::new(size),
+                    )?;
+                    obj.scale(sx, 1.0)?;
+                    if let Some(t) = obj.as_text_object_mut() {
+                        t.set_render_mode(PdfPageTextRenderMode::Invisible)?;
+                    }
+                }
+            }
+            page.regenerate_content()?;
+        }
+        Ok(pdf.save_to_bytes()?)
+    }
+}

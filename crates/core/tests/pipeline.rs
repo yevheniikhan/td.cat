@@ -113,3 +113,22 @@ fn three_outputs_from_one_ir() {
     let pngs = core::export_as(&p, "png", &dir.join("page.png"), engine.as_ref(), &settings, 50.0).unwrap();
     assert_eq!(pngs.len(), 2);
 }
+
+#[test]
+fn rebuild_without_translation() {
+    // Mode A of the original text: no provider, no targets; the output keeps the English text.
+    let Ok(engine) = PdfEngine::load(None) else { return };
+    let dir = tempdir();
+    let src = dir.join("brochure.pdf");
+    std::fs::copy(fixture("forest_brochure.pdf"), &src).unwrap();
+    let settings = Settings::default();
+    let p = Project::open(&src, Some(&engine), &settings).unwrap();
+    assert!(p.doc.segments().all(|s| s.target.is_none()));
+    let out = dir.join("brochure.en.pdf");
+    let files = core::export_source(&p, "pdf-a", &out, Some(&engine), &settings, 72.0).unwrap();
+    let re = engine.parse(&std::fs::read(&files[0]).unwrap(), "x.pdf").unwrap();
+    let text: String = re.segments().map(|s| tdcat_segment::plain_text(&s.source)).collect::<Vec<_>>().join(" ");
+    assert!(text.contains("Forests and people"), "{text}");
+    let docx = core::export_source(&p, "docx", &dir.join("b.docx"), Some(&engine), &settings, 72.0).unwrap();
+    assert!(std::fs::read(&docx[0]).unwrap().starts_with(b"PK"));
+}

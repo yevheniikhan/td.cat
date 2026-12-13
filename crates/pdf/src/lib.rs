@@ -313,6 +313,10 @@ impl PdfEngine {
                 if let Some(l) = info.lang {
                     doc.meta.insert("pdf:lang".into(), l);
                 }
+                // a title that is just the file name says nothing
+                let stem = std::path::Path::new(src_name).file_stem().map(|x| x.to_string_lossy().to_lowercase()).unwrap_or_default();
+                let mut info = meta::MetaInfo { texts: info.texts, ..Default::default() };
+                info.texts.retain(|(loc, t)| !(loc == "title" && t.trim().to_lowercase() == stem));
                 if !info.texts.is_empty() {
                     let blocks = info
                         .texts
@@ -1348,7 +1352,8 @@ pub fn add_ocr_blocks(doc: &mut Document, page: usize, lines: &[OcrText], img: &
                 x1: l.bbox[2],
                 y0: l.bbox[1],
                 y1: l.bbox[3],
-                size: (h * 0.8).max(4.0),
+                // OCR line boxes span ascenders to descenders: ≈ 1.05 × the font size
+                size: (h * 0.95).max(4.0),
                 base_y: l.bbox[3] - h * 0.2,
                 rotated: false,
                 font: "OCR".into(),
@@ -1364,6 +1369,14 @@ pub fn add_ocr_blocks(doc: &mut Document, page: usize, lines: &[OcrText], img: &
     let mut sizes: Vec<f32> = spans.iter().map(|s| s.size).collect();
     sizes.sort_by(|a, b| a.partial_cmp(b).unwrap());
     let body = sizes[sizes.len() / 2];
+    // OCR box heights vary with ascenders/descenders: snap near-body sizes to the body size
+    // so lines of one paragraph stay one block.
+    let mut spans = spans;
+    for sp in spans.iter_mut() {
+        if (sp.size - body).abs() < body * 0.22 {
+            sp.size = body;
+        }
+    }
     let conf = lines.iter().map(|l| l.conf).sum::<f32>() / lines.len().max(1) as f32;
     let raw = group_blocks(&spans);
     let start = doc.parts[pi].blocks.len();
@@ -1414,9 +1427,392 @@ pub fn add_ocr_blocks(doc: &mut Document, page: usize, lines: &[OcrText], img: &
         });
     }
     let n = out.len();
+    // Pictures on the scan (not covered by text) become graphics regions, so the rebuild
+    // (mode A) keeps them as figures.
+    let text_boxes: Vec<[f32; 4]> = out.iter().filter_map(|b| b.bbox).collect();
+    let figs = detect_image_regions(img, dpi, &text_boxes);
+    doc.parts[pi].graphics.extend(figs);
     doc.parts[pi].blocks.extend(out);
     doc.meta.insert(format!("page:{page}:ocr"), engine.into());
     n
+}
+
+/// Regions of a page image with "ink" that no text box covers: photos, charts, logos.
+/// Grid of 4 pt cells → connected components → boxes (pt) larger than 40 × 30 pt.
+pub fn detect_image_regions(img: &image::RgbaImage, dpi: f32, text_boxes: &[[f32; 4]]) -> Vec<[f32; 4]> {
+    let k = dpi / 72.0;
+    let cell = 4.0f32;
+    let (w, h) = img.dimensions();
+    let (gw, gh) = (((w as f32 / k) / cell).ceil() as usize, ((h as f32 / k) / cell).ceil() as usize);
+    if gw == 0 || gh == 0 {
+        return vec![];
+    }
+    // paper colour: median of a sparse sample
+    let mut ch: [Vec<u8>; 3] = [vec![], vec![], vec![]];
+    for y in (0..h).step_by(17) {
+        for x in (0..w).step_by(17) {
+            let p = img.get_pixel(x, y);
+            for c in 0..3 {
+                ch[c].push(p[c]);
+            }
+        }
+    }
+    let bg = [median(&mut ch[0]), median(&mut ch[1]), median(&mut ch[2])];
+    let covered = |cx: f32, cy: f32| text_boxes.iter().any(|t| cx >= t[0] - 4.0 && cx <= t[2] + 4.0 && cy >= t[1] - 4.0 && cy <= t[3] + 4.0);
+    let mut ink = vec![false; gw * gh];
+    for gy in 0..gh {
+        for gx in 0..gw {
+            let (cx, cy) = ((gx as f32 + 0.5) * cell, (gy as f32 + 0.5) * cell);
+            if covered(cx, cy) {
+                continue;
+            }
+            let (x0, y0) = ((gx as f32 * cell * k) as u32, (gy as f32 * cell * k) as u32);
+            let (x1, y1) = ((((gx + 1) as f32 * cell * k) as u32).min(w), (((gy + 1) as f32 * cell * k) as u32).min(h));
+            let (mut n, mut d) = (0u32, 0u32);
+            for y in (y0..y1).step_by(2) {
+                for x in (x0..x1).step_by(2) {
+                    let p = img.get_pixel(x, y);
+                    n += 1;
+                    if (0..3).map(|c| (p[c] as i32 - bg[c] as i32).unsigned_abs()).sum::<u32>() > 60 {
+                        d += 1;
+                    }
+                }
+            }
+            ink[gy * gw + gx] = n > 0 && d * 5 > n; // > 20 % of the cell differs from paper
+        }
+    }
+    let mut seen = vec![false; gw * gh];
+    let mut out = vec![];
+    for start in 0..gw * gh {
+        if !ink[start] || seen[start] {
+            continue;
+        }
+        let mut stack = vec![start];
+        seen[start] = true;
+        let (mut minx, mut miny, mut maxx, mut maxy, mut count) = (usize::MAX, usize::MAX, 0, 0, 0usize);
+        while let Some(i) = stack.pop() {
+            let (x, y) = (i % gw, i / gw);
+            minx = minx.min(x);
+            maxx = maxx.max(x);
+            miny = miny.min(y);
+            maxy = maxy.max(y);
+            count += 1;
+            let mut push = |j: usize| {
+                if ink[j] && !seen[j] {
+                    seen[j] = true;
+                    stack.push(j);
+                }
+            };
+            if x > 0 {
+                push(i - 1);
+            }
+            if x + 1 < gw {
+                push(i + 1);
+            }
+            if y > 0 {
+                push(i - gw);
+            }
+            if y + 1 < gh {
+                push(i + gw);
+            }
+        }
+        let bw = (maxx - minx + 1) as f32 * cell;
+        let bh = (maxy - miny + 1) as f32 * cell;
+        let fill = count as f32 / ((maxx - minx + 1) * (maxy - miny + 1)) as f32;
+        if bw >= 40.0 && bh >= 30.0 && fill > 0.15 {
+            out.push([minx as f32 * cell, miny as f32 * cell, (maxx + 1) as f32 * cell, (maxy + 1) as f32 * cell]);
+        }
+    }
+    out
+}
+
+/// Running headers, footers and page numbers among OCR blocks: text in the top/bottom 7 %
+/// that repeats on most scanned pages (digits normalised), or a bare number there.
+pub fn classify_ocr_bands(doc: &mut Document) {
+    let norm = |t: &str| t.chars().map(|c| if c.is_ascii_digit() { '#' } else { c }).collect::<String>().to_lowercase();
+    let pages: Vec<usize> = doc
+        .parts
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| p.kind == PartKind::Page && p.blocks.iter().any(|b| b.locator.starts_with("ocr:")))
+        .map(|(i, _)| i)
+        .collect();
+    let mut freq: HashMap<String, usize> = HashMap::new();
+    for &pi in &pages {
+        let h = doc.parts[pi].height.unwrap_or(842.0);
+        for b in doc.parts[pi].blocks.iter().filter(|b| b.locator.starts_with("ocr:")) {
+            if let Some(bb) = b.bbox {
+                if bb[3] < 0.1 * h || bb[1] > 0.9 * h {
+                    *freq.entry(norm(&seg::plain_text(&b.source()))).or_default() += 1;
+                }
+            }
+        }
+    }
+    for &pi in &pages {
+        let h = doc.parts[pi].height.unwrap_or(842.0);
+        for b in doc.parts[pi].blocks.iter_mut().filter(|b| b.locator.starts_with("ocr:") && b.kind != BlockKind::TableCell) {
+            let Some(bb) = b.bbox else { continue };
+            let (top, bottom) = (bb[3] < 0.1 * h, bb[1] > 0.9 * h);
+            if !(top || bottom) {
+                continue;
+            }
+            let t = seg::plain_text(&b.source());
+            if t.trim().chars().all(|c| c.is_ascii_digit() || c.is_whitespace() || "-–—/.".contains(c)) {
+                b.kind = BlockKind::PageNumber;
+                b.translate = Translate::No;
+            } else if pages.len() > 1 && freq.get(&norm(&t)).copied().unwrap_or(0) * 10 >= pages.len() * 6 {
+                b.kind = if top { BlockKind::PageHeader } else { BlockKind::PageFooter };
+            }
+        }
+    }
+}
+
+/// A layout region from a document-parsing model (PaddleOCR-VL and similar), page points.
+#[derive(Clone, Debug)]
+pub struct LayoutRegion {
+    /// Model label: `doc_title`, `paragraph_title`, `text`, `table`, `image`, `chart`,
+    /// `formula`, `header`, `footer`, `number`, `figure_title`, `footnote`, `seal`, …
+    pub label: String,
+    pub text: String,
+    pub bbox: [f32; 4],
+    /// Table content as rows × cells (parsed from HTML/OTSL), for `table` regions.
+    pub table: Option<Vec<Vec<String>>>,
+}
+
+/// Font size that lets `chars` characters fill a box (≈ 0.5 em per character, 1.2 leading).
+fn size_for_box(bb: &[f32; 4], chars: usize, single_line_h: bool) -> f32 {
+    let (w, h) = ((bb[2] - bb[0]).max(1.0), (bb[3] - bb[1]).max(1.0));
+    if single_line_h || chars == 0 {
+        return (h / 1.25).clamp(5.0, 48.0);
+    }
+    let s = (w * h / (0.5 * 1.2 * chars as f32)).sqrt();
+    // never larger than one line filling the height
+    s.min(h / 1.2).clamp(5.0, 48.0)
+}
+
+/// Blocks from layout regions of a scanned page (concept, layer 4 with a document-parsing
+/// model): reading order kept, headings with levels, tables as cells, pictures and formulas as
+/// graphics (kept as pixels by the overlay, cut as figures by the rebuild).
+pub fn add_layout_blocks(doc: &mut Document, page: usize, regions: &[LayoutRegion], img: &image::RgbaImage, dpi: f32, engine: &str) -> usize {
+    let name = format!("page:{page}");
+    let Some(pi) = doc.parts.iter().position(|p| p.name == name) else { return 0 };
+    let k = dpi / 72.0;
+    let px = |b: &[f32; 4]| [(b[0] * k).max(0.0) as u32, (b[1] * k).max(0.0) as u32, (b[2] * k) as u32, (b[3] * k) as u32];
+    let start = doc.parts[pi].blocks.len();
+    let mut out: Vec<Block> = vec![];
+    let mut graphics = vec![];
+    let mut tables = 0u32;
+    let make =
+        |doc: &mut Document, out: &mut Vec<Block>, text: &str, bb: [f32; 4], kind: BlockKind, level: Option<u8>, cell: Option<[u32; 3]>, single: bool| {
+            let text = text.trim();
+            if text.is_empty() {
+                return;
+            }
+            let (bg, ink) = sample_colours(img, px(&bb));
+            let size = size_for_box(&bb, text.chars().count(), single);
+            let bold = matches!(kind, BlockKind::Heading);
+            let style_id = doc.intern_style(Style {
+                font_family: Some(if bold { "OCR-Bold".into() } else { "OCR".into() }),
+                size_pt: Some((size * 10.0).round() / 10.0),
+                bold,
+                color: Some(Color::Rgb(ink[0], ink[1], ink[2])),
+                ..Default::default()
+            });
+            let idx = start + out.len();
+            let anchor = format!("{name}#layout:{idx}");
+            let letters = text.chars().filter(|c| c.is_alphabetic()).count();
+            let translate = if matches!(kind, BlockKind::PageNumber) || letters < 2 { Translate::No } else { Translate::Yes };
+            let segments: Vec<Segment> = seg::split_sentences(&seg::escape(text))
+                .into_iter()
+                .enumerate()
+                .map(|(i, s)| {
+                    let mut sg = Segment::new(&format!("{anchor}#{i}"), s);
+                    if !seg::plain_text(&sg.source).chars().any(|c| c.is_alphabetic()) {
+                        sg.locked = true;
+                    }
+                    sg
+                })
+                .collect();
+            // synthetic lines for the overlay: evenly spaced baselines
+            let pitch = size * 1.2;
+            let n = (((bb[3] - bb[1]) / pitch).round() as usize).max(1);
+            let lines = (0..n)
+                .map(|i| {
+                    let top = bb[1] + i as f32 * pitch;
+                    Line { bbox: [bb[0], top, bb[2], top + pitch], baseline: top + size * 0.95, text: String::new(), style: style_id.clone() }
+                })
+                .collect();
+            out.push(Block {
+                id: short_hash(&anchor),
+                kind,
+                ord: idx as u32,
+                bbox: Some(bb),
+                z: u32::MAX,
+                translate,
+                why: Some(format!("{engine} layout")),
+                lock_hash: None,
+                style: Some(style_id),
+                tags: vec![],
+                segments,
+                lines,
+                locator: format!("ocr:{:02X}{:02X}{:02X}", bg[0], bg[1], bg[2]),
+                joiner: " ".into(),
+                cell,
+                level,
+            });
+        };
+    for r in regions {
+        let label = r.label.to_lowercase();
+        let text = clean_markdown(&r.text);
+        match label.as_str() {
+            "image" | "chart" | "figure" | "seal" | "header_image" | "footer_image" | "formula" | "display_formula" | "inline_formula" | "formula_number"
+            | "algorithm" => graphics.push(r.bbox),
+            "table" => {
+                let rows = r.table.clone().unwrap_or_default();
+                if rows.is_empty() {
+                    graphics.push(r.bbox);
+                    continue;
+                }
+                tables += 1;
+                let ncols = rows.iter().map(|x| x.len()).max().unwrap_or(1).max(1);
+                // column widths ∝ longest text in the column, rows of equal height (estimated)
+                let weights: Vec<f32> =
+                    (0..ncols).map(|c| rows.iter().map(|row| row.get(c).map_or(0, |t| t.chars().count())).max().unwrap_or(0).max(3) as f32).collect();
+                let total: f32 = weights.iter().sum();
+                let (tw, th) = (r.bbox[2] - r.bbox[0], r.bbox[3] - r.bbox[1]);
+                let rh = th / rows.len() as f32;
+                let mut x = r.bbox[0];
+                let mut xs = vec![x];
+                for wgt in &weights {
+                    x += tw * wgt / total;
+                    xs.push(x);
+                }
+                for (ri, row) in rows.iter().enumerate() {
+                    for (ci, t) in row.iter().enumerate() {
+                        let cb = [xs[ci] + 2.0, r.bbox[1] + ri as f32 * rh + 2.0, xs[ci + 1] - 2.0, r.bbox[1] + (ri + 1) as f32 * rh - 2.0];
+                        make(doc, &mut out, t, cb, BlockKind::TableCell, None, Some([100 + tables, ri as u32, ci as u32]), true);
+                    }
+                }
+            }
+            "doc_title" => make(doc, &mut out, &text, r.bbox, BlockKind::Heading, Some(1), None, false),
+            "paragraph_title" | "title" => make(doc, &mut out, &text, r.bbox, BlockKind::Heading, Some(2), None, false),
+            "header" => make(doc, &mut out, &text, r.bbox, BlockKind::PageHeader, None, None, true),
+            "footer" => make(doc, &mut out, &text, r.bbox, BlockKind::PageFooter, None, None, true),
+            "number" | "page_number" => make(doc, &mut out, &text, r.bbox, BlockKind::PageNumber, None, None, true),
+            "figure_title" | "table_title" | "chart_title" | "caption" | "figure_caption" | "table_caption" => {
+                make(doc, &mut out, &text, r.bbox, BlockKind::Caption, None, None, false)
+            }
+            _ => make(doc, &mut out, &text, r.bbox, BlockKind::Paragraph, None, None, false),
+        }
+    }
+    let n = out.len();
+    doc.parts[pi].graphics.extend(graphics);
+    doc.parts[pi].blocks.extend(out);
+    doc.meta.insert(format!("page:{page}:ocr"), engine.into());
+    n
+}
+
+/// Strip Markdown a parser may emit around plain text (`# `, `**`, `__`, list markers kept).
+fn clean_markdown(t: &str) -> String {
+    let t = t.trim().trim_start_matches('#').trim();
+    t.replace("**", "").replace("__", "").replace("<br>", " ").replace("<br/>", " ")
+}
+
+/// Replace the source text of a block (e.g. a better reading of the same region).
+pub fn set_block_source(b: &mut Block, text: &str) {
+    let anchor = b.segments.first().map(|s| s.id.rsplit_once('#').map(|x| x.0.to_string()).unwrap_or_default()).unwrap_or_default();
+    b.segments = seg::split_sentences(&seg::escape(text.trim()))
+        .into_iter()
+        .enumerate()
+        .map(|(i, s)| {
+            let mut sg = Segment::new(&format!("{anchor}#{i}"), s);
+            if !seg::plain_text(&sg.source).chars().any(|c| c.is_alphabetic()) {
+                sg.locked = true;
+            }
+            sg
+        })
+        .collect();
+    b.tags.clear();
+}
+
+/// Parse a recognised table: HTML (`<tr><td>…`), OTSL (`<fcel>…<nl>`) or Markdown pipes.
+pub fn parse_table_text(t: &str) -> Vec<Vec<String>> {
+    let strip = |s: &str| -> String {
+        let mut out = String::new();
+        let mut in_tag = false;
+        for c in s.chars() {
+            match c {
+                '<' => in_tag = true,
+                '>' => in_tag = false,
+                _ if !in_tag => out.push(c),
+                _ => {}
+            }
+        }
+        out.replace("&amp;", "&")
+            .replace("&lt;", "<")
+            .replace("&gt;", ">")
+            .replace("&nbsp;", " ")
+            .replace("&quot;", "\"")
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    if t.to_lowercase().contains("<tr") {
+        // HTML: tags are ASCII, so lower-casing keeps byte offsets
+        let low = t.to_ascii_lowercase();
+        let mut rows = vec![];
+        let mut pos = 0;
+        while let Some(r0) = low[pos..].find("<tr").map(|i| pos + i) {
+            let r1 = low[r0..].find("</tr").map(|i| r0 + i).unwrap_or(low.len());
+            let mut cells = vec![];
+            let mut c = r0 + 3;
+            while let Some(c0) = [low[c..r1].find("<td"), low[c..r1].find("<th")].into_iter().flatten().min().map(|i| c + i) {
+                let open_end = low[c0..r1].find('>').map(|i| c0 + i + 1).unwrap_or(r1);
+                let close = low[open_end..r1].find("</t").map(|i| open_end + i).unwrap_or(r1);
+                cells.push(strip(&t[open_end..close]));
+                c = close.max(open_end) + 1;
+                if c >= r1 {
+                    break;
+                }
+            }
+            if !cells.is_empty() {
+                rows.push(cells);
+            }
+            pos = r1 + 1;
+            if pos >= low.len() {
+                break;
+            }
+        }
+        return rows;
+    }
+    if t.contains("<fcel>") || t.contains("<ecel>") || t.contains("<nl>") {
+        return t
+            .split("<nl>")
+            .map(|row| {
+                let mut cells = vec![];
+                let mut rest = row;
+                while let Some(pos) = rest.find('<') {
+                    let tag_end = rest[pos..].find('>').map(|e| pos + e + 1).unwrap_or(rest.len());
+                    let tag = &rest[pos..tag_end];
+                    let next = rest[tag_end..].find('<').map(|e| tag_end + e).unwrap_or(rest.len());
+                    let body = &rest[tag_end..next];
+                    match tag {
+                        "<fcel>" => cells.push(strip(body)),
+                        "<ecel>" | "<lcel>" | "<ucel>" | "<xcel>" => cells.push(String::new()),
+                        _ => {}
+                    }
+                    rest = &rest[next..];
+                }
+                cells
+            })
+            .filter(|r: &Vec<String>| !r.is_empty())
+            .collect();
+    }
+    t.lines()
+        .map(|l| l.trim())
+        .filter(|l| l.starts_with('|') && !l.chars().all(|c| matches!(c, '|' | '-' | ':' | ' ')))
+        .map(|l| l.trim_matches('|').split('|').map(|c| strip(c)).collect())
+        .collect()
 }
 
 impl PdfEngine {

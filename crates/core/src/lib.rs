@@ -28,6 +28,7 @@ pub use tdcat_qa as qa;
 pub use tdcat_rebuild as rebuild;
 
 pub mod ocr;
+pub mod paddle;
 pub use tdcat_store as store;
 
 /// User settings (stored as JSON next to the database).
@@ -55,8 +56,13 @@ pub struct Settings {
     pub translate_ask_blocks: bool,
     pub ui_lang: String,
     pub pdfium_dir: String,
-    /// OCR for scanned PDF pages: auto | windows | tesseract | vision | off
+    /// OCR for scanned PDF pages: auto | paddle | paddle-vlm | windows | tesseract | vision | off
     pub ocr: String,
+    /// PaddleOCR-VL-1.8 pipeline server (`paddlex --serve --pipeline PaddleOCR-VL-1.8`).
+    pub paddle_url: String,
+    /// PaddleOCR-VL recogniser, OpenAI-compatible (`paddleocr genai_server`, vLLM, llama.cpp, Ollama).
+    pub paddle_vlm_url: String,
+    pub paddle_vlm_model: String,
 }
 
 impl Default for Settings {
@@ -77,6 +83,9 @@ impl Default for Settings {
             ui_lang: "uk".into(),
             pdfium_dir: String::new(),
             ocr: "auto".into(),
+            paddle_url: "http://127.0.0.1:8080".into(),
+            paddle_vlm_url: "http://127.0.0.1:8118/v1".into(),
+            paddle_vlm_model: "PaddleOCR-VL-1.8-0.9B".into(),
         }
     }
 }
@@ -499,6 +508,34 @@ pub fn rebuild_pdf(p: &Project, engine: Option<&pdf::PdfEngine>, settings: &Sett
     let (pdf, typst) = rebuild::typst_out::render_pdf(&m)?;
     let pages = engine.and_then(|e| e.page_count(&pdf).ok()).unwrap_or(0);
     Ok(Rebuilt { pdf, typst, pages })
+}
+
+/// The document "translated" into itself: every segment's target is its source, the target
+/// language is the source language and quotes stay as they are. Rebuilding this view gives a
+/// clean new PDF/DOCX/PPTX of the original text: reflowed (mode A), re-typeset over a scan
+/// (mode B), or converted between formats, with no translation at all.
+pub fn source_view(p: &Project) -> Project {
+    let mut q = Project { path: p.path.clone(), original: p.original.clone(), doc: p.doc.clone(), head: p.head.clone() };
+    q.doc.tgt_lang = q.doc.src_lang.clone();
+    q.doc.quote_policy.name = "preserve".into();
+    for part in q.doc.parts.iter_mut() {
+        for b in part.blocks.iter_mut() {
+            for sg in b.segments.iter_mut() {
+                if !sg.locked {
+                    sg.target = Some(sg.source.clone());
+                }
+            }
+        }
+    }
+    q
+}
+
+/// [`export_as`] of the [`source_view`]: rebuild without translating.
+pub fn export_source(p: &Project, fmt: &str, out: &Path, engine: Option<&pdf::PdfEngine>, settings: &Settings, dpi: f32) -> Result<Vec<PathBuf>> {
+    let mut s = settings.clone();
+    s.tgt_lang = s.src_lang.clone();
+    s.quote_policy = "preserve".into();
+    export_as(&source_view(p), fmt, out, engine, &s, dpi)
 }
 
 /// Output formats of [`export_as`].

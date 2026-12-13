@@ -54,15 +54,29 @@ impl TdApp {
                 let pdf_only = matches!(*fmt, "pdf-b" | "docx-fixed" | "pptx-fixed" | "pdf-ocr");
                 let enabled = !pdf_only || kind == Some(DocKind::Pdf);
                 if ui.add_enabled(enabled, egui::Button::new(self.tr(key))).clicked() {
-                    self.start_export(fmt, ext);
+                    self.start_export(fmt, ext, false);
                     ui.close();
                 }
             }
+            ui.separator();
+            // Rebuild the original text, no translation: clean reflowed PDF, scan → text, conversion.
+            ui.menu_button(self.tr("no_translation"), |ui| {
+                for (fmt, key, ext) in OUTPUTS.iter().filter(|o| !matches!(o.0, "pdf-ocr")) {
+                    let pdf_only = matches!(*fmt, "pdf-b" | "docx-fixed" | "pptx-fixed");
+                    let enabled = !pdf_only || kind == Some(DocKind::Pdf);
+                    if ui.add_enabled(enabled, egui::Button::new(self.tr(key))).clicked() {
+                        self.start_export(fmt, ext, true);
+                        ui.close();
+                    }
+                }
+            })
+            .response
+            .on_hover_text(self.tr("no_translation_hint"));
         });
     }
 
     /// Produce one output format in the background (concept: three outputs from one IR).
-    pub(super) fn start_export(&mut self, fmt: &str, ext: &str) {
+    pub(super) fn start_export(&mut self, fmt: &str, ext: &str, source_only: bool) {
         self.commit_editor_into(None);
         let Some(p) = &self.project else { return };
         let stem = p.path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
@@ -75,13 +89,18 @@ impl TdApp {
             "pdf-cmyk" => ".cmyk",
             _ => "",
         };
-        let def = format!("{stem}.{}{suffix}.{ext}", p.doc.tgt_lang);
+        let lang = if source_only { &p.doc.src_lang } else { &p.doc.tgt_lang };
+        let def = format!("{stem}.{lang}{suffix}.{ext}");
         let Some(out) = rfd::FileDialog::new().set_file_name(def).save_file() else { return };
         let Some(p) = self.project.take() else { return };
         let (tx, settings, engine, fmt) = (self.tx.clone(), self.settings.clone(), self.engine.clone(), fmt.to_string());
         self.busy = Some(format!("{} {fmt}", self.tr("output")));
         std::thread::spawn(move || {
-            let res = core::export_as(&p, &fmt, &out, engine.as_deref(), &settings, 150.0);
+            let res = if source_only {
+                core::export_source(&p, &fmt, &out, engine.as_deref(), &settings, 150.0)
+            } else {
+                core::export_as(&p, &fmt, &out, engine.as_deref(), &settings, 150.0)
+            };
             let _ = match res {
                 Ok(files) => {
                     let preview = if fmt.starts_with("pdf") { std::fs::read(&files[0]).ok() } else { None };

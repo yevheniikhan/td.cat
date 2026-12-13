@@ -16,9 +16,15 @@ pub struct Cli {
     /// Directory with pdfium.dll / libpdfium.so
     #[arg(long, global = true)]
     pdfium: Option<PathBuf>,
-    /// OCR for scanned PDF pages: auto | windows | tesseract | vision | off
+    /// OCR for scanned PDF pages: auto | paddle | paddle-vlm | windows | tesseract | vision | off
     #[arg(long, global = true)]
     ocr: Option<String>,
+    /// PaddleOCR-VL-1.8 pipeline server (paddlex --serve --pipeline PaddleOCR-VL-1.8), e.g. http://127.0.0.1:8080
+    #[arg(long, global = true)]
+    paddle_url: Option<String>,
+    /// PaddleOCR-VL recogniser, OpenAI-compatible, e.g. http://127.0.0.1:8118/v1
+    #[arg(long, global = true)]
+    paddle_vlm_url: Option<String>,
     #[command(subcommand)]
     cmd: Option<Cmd>,
 }
@@ -91,6 +97,9 @@ enum Cmd {
         from: String,
         #[arg(long, default_value = "uk")]
         to: String,
+        /// Rebuild the original text without translating (clean reflowed PDF, scan → text PDF/DOCX, format conversion)
+        #[arg(long)]
+        source: bool,
     },
     /// Export for CAT tools (after TM pre-translation)
     Export {
@@ -315,6 +324,12 @@ fn run(cli: Cli) -> Result<()> {
     if let Some(o) = &cli.ocr {
         settings.ocr = o.clone();
     }
+    if let Some(u) = &cli.paddle_url {
+        settings.paddle_url = u.clone();
+    }
+    if let Some(u) = &cli.paddle_vlm_url {
+        settings.paddle_vlm_url = u.clone();
+    }
     let Some(cmd) = cli.cmd else {
         crate::gui::run();
         return Ok(());
@@ -482,19 +497,29 @@ fn run(cli: Cli) -> Result<()> {
                 println!("bleed {mm} mm: {}", out.display());
             }
         }
-        Cmd::Rebuild { file, format, out, dpi, from, to } => {
+        Cmd::Rebuild { file, format, out, dpi, from, to, source } => {
             let e = engine(cli.pdfium.as_deref(), &settings);
             settings.src_lang = from;
             settings.tgt_lang = to;
             let mut p = Project::open(&file, e.as_ref(), &settings)?;
-            if !file.to_string_lossy().ends_with(".tdcat.json") {
+            if !source && !file.to_string_lossy().ends_with(".tdcat.json") {
                 // a plain document: reuse the stored translation of the same file
                 let store = Store::open(&Store::default_path())?;
                 core::incremental_reuse(&mut p, &store)?;
             }
-            let out = out.unwrap_or_else(|| output_name(&p.default_output(), &format));
+            let base = if source {
+                let stem = file.file_stem().unwrap_or_default().to_string_lossy().trim_end_matches(".tdcat").to_string();
+                file.with_file_name(format!("{stem}.{}.{}", p.doc.src_lang, file.extension().unwrap_or_default().to_string_lossy()))
+            } else {
+                p.default_output()
+            };
+            let out = out.unwrap_or_else(|| output_name(&base, &format));
             let t = std::time::Instant::now();
-            let files = core::export_as(&p, &format, &out, e.as_ref(), &settings, dpi)?;
+            let files = if source {
+                core::export_source(&p, &format, &out, e.as_ref(), &settings, dpi)?
+            } else {
+                core::export_as(&p, &format, &out, e.as_ref(), &settings, dpi)?
+            };
             for f in &files {
                 println!("{}", f.display());
             }

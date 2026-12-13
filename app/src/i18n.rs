@@ -171,6 +171,20 @@ const T: &[(&str, &str, &str)] = &[
     ("move_hint", "Тягніть рамку, щоб пересунути блок; квадрат у куті змінює розмір.", "Drag the frame to move the block; the corner square resizes it."),
     ("no_output", "Спершу зберіть PDF.", "Build a PDF first."),
     ("decision", "Рішення", "Decision"),
+    ("no_translation", "Без перекладу", "Without translation"),
+    (
+        "no_translation_hint",
+        "Перезібрати оригінальний текст: чистий PDF з перетіканням, скан → текстовий PDF чи DOCX, інший формат.",
+        "Rebuild the original text: a clean reflowed PDF, scan → text PDF or DOCX, another format.",
+    ),
+    (
+        "paddle_hint",
+        "Розпізнавання сканів моделлю PaddleOCR-VL-1.8: сервер конвеєра (рамки, порядок читання, таблиці) або лише розпізнавач (OpenAI-сумісний).",
+        "Scan recognition with PaddleOCR-VL-1.8: pipeline server (boxes, reading order, tables) or recogniser only (OpenAI-compatible).",
+    ),
+    ("paddle_pipeline", "Сервер конвеєра: paddlex --serve --pipeline PaddleOCR-VL-1.8", "Pipeline server: paddlex --serve --pipeline PaddleOCR-VL-1.8"),
+    ("paddle_vlm", "Розпізнавач (URL, модель)", "Recogniser (URL, model)"),
+    ("check", "Перевірити", "Check"),
     ("reason", "Причина", "Reason"),
 ];
 

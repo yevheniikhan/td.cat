@@ -48,7 +48,7 @@ pub fn tools() -> Vec<Value> {
         tool("glossary_lookup", "Glossary terms (selected glossaries in settings) that occur in a text.",
             json!({"text": {"type": "string"}}), &["text"]),
         tool("rebuild", "Assemble the translated file and return its path. Without `format`: the document's own format (PDF by the project mode, DOCX, PPTX). Formats: pdf-a (rebuild with reflow), pdf-b (overlay), docx (editable), docx-fixed, pptx-fixed, png, jpg, typ, pdf-ocr, pdf-x, pdf-cmyk.",
-            json!({"output": {"type": "string", "description": "optional output path"}, "format": {"type": "string"}}), &[]),
+            json!({"output": {"type": "string", "description": "optional output path"}, "format": {"type": "string"}, "source_only": {"type": "boolean", "description": "rebuild the original text without translation"}}), &[]),
         tool("verify", "Run QA: hard gates (tags, locked blocks, quotes, empty, positions, glyphs) and soft checks. Returns the JSON report.",
             json!({}), &[]),
         tool("export_cat", "Export for CAT tools: xliff2 | xliff12 | sdlxliff | bilingual-docx | ir-xml | ir-json.",
@@ -159,9 +159,15 @@ impl Server {
             "rebuild" => {
                 let out = s("output").map(PathBuf::from);
                 let p = self.project.as_ref().ok_or_else(|| anyhow!("no document open"))?;
-                if let Some(fmt) = s("format") {
+                let source_only = a.get("source_only").and_then(|v| v.as_bool()).unwrap_or(false);
+                if source_only || s("format").is_some() {
+                    let fmt = s("format").unwrap_or_else(|| "pdf-a".into());
                     let out = out.ok_or_else(|| anyhow!("output required with format"))?;
-                    let files = core::export_as(p, &fmt, &out, self.engine.as_ref(), &self.settings, 150.0)?;
+                    let files = if source_only {
+                        core::export_source(p, &fmt, &out, self.engine.as_ref(), &self.settings, 150.0)?
+                    } else {
+                        core::export_as(p, &fmt, &out, self.engine.as_ref(), &self.settings, 150.0)?
+                    };
                     return Ok(json!({"outputs": files.iter().map(|f| f.display().to_string()).collect::<Vec<_>>()}));
                 }
                 let r = core::assemble(p, out.as_deref(), self.engine.as_ref(), &self.settings)?;

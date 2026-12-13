@@ -29,5 +29,9 @@ First public version.
   charts, SmartArt, alt text, RTL paragraph direction.
 - QA: re-parse, locked-block pixel identity, SSIM of graphics. Versioning: Merkle roots, JSON-Patch
   diffs, branches, rollback.
+- PaddleOCR-VL-1.8 for scans: pipeline server (layout regions, labels, reading order, tables) or
+  recogniser only (OpenAI-compatible) on boxes found locally; picture regions on scans kept as
+  figures; running headers and page numbers on scans recognised.
+- Rebuild without translation (source view): every output format for the original text.
 - GUI: mode switch, output menu, zoom, drag/resize of blocks, undo/redo, block review, versions,
   preflight, concordance.

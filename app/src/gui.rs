@@ -313,6 +313,7 @@ pub struct TdApp {
     concordance_q: String,
     concordance: Vec<(String, String, String)>,
     translated_pages: usize,
+    paddle_status: Option<String>,
 }
 
 impl TdApp {
@@ -382,6 +383,7 @@ impl TdApp {
             concordance_q: String::new(),
             concordance: vec![],
             translated_pages: 0,
+            paddle_status: None,
             mark: image::load_from_memory(include_bytes!("../../assets/mark.png")).ok().map(|i| {
                 let i = i.to_rgba8();
                 let size = [i.width() as usize, i.height() as usize];
@@ -1719,6 +1721,30 @@ impl TdApp {
                     }
                 });
                 ui.end_row();
+                ui.label("PaddleOCR-VL-1.8").on_hover_text(t(lang, "paddle_hint"));
+                ui.horizontal(|ui| {
+                    ui.add(egui::TextEdit::singleline(&mut s.paddle_url).desired_width(200.0)).on_hover_text(t(lang, "paddle_pipeline"));
+                    if ui.small_button(t(lang, "check")).clicked() {
+                        let ok = core::paddle::reachable(&s.paddle_url);
+                        self.paddle_status = Some(format!("{}: {}", s.paddle_url, if ok { "OK" } else { "—" }));
+                    }
+                });
+                ui.end_row();
+                ui.label(t(lang, "paddle_vlm"));
+                ui.horizontal(|ui| {
+                    ui.add(egui::TextEdit::singleline(&mut s.paddle_vlm_url).desired_width(200.0));
+                    ui.add(egui::TextEdit::singleline(&mut s.paddle_vlm_model).desired_width(170.0));
+                    if ui.small_button(t(lang, "check")).clicked() {
+                        let ok = core::paddle::reachable(&s.paddle_vlm_url);
+                        self.paddle_status = Some(format!("{}: {}", s.paddle_vlm_url, if ok { "OK" } else { "—" }));
+                    }
+                });
+                ui.end_row();
+                if let Some(st) = &self.paddle_status {
+                    ui.label("");
+                    ui.label(RichText::new(st).small().color(MUTED));
+                    ui.end_row();
+                }
                 ui.label(t(lang, "font_override"));
                 ui.horizontal(|ui| {
                     ui.add(egui::TextEdit::singleline(&mut s.font_override).desired_width(260.0).hint_text("auto"));

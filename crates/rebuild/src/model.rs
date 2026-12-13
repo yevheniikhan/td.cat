@@ -453,7 +453,7 @@ pub fn build_model(doc: &Document, engine: Option<&PdfEngine>, figure_source: Op
                         let idx = match table_at.get(&(pi, t)) {
                             Some(i) => *i,
                             None => {
-                                items.push(Item::Table { rows: vec![], size });
+                                items.push(Item::Table { rows: vec![], size: size.min(body) });
                                 table_at.insert((pi, t), items.len() - 1);
                                 items.len() - 1
                             }

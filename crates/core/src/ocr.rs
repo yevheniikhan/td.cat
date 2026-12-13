@@ -9,9 +9,21 @@ use anyhow::{anyhow, bail, Result};
 use std::path::PathBuf;
 use std::process::Command;
 
-pub const BACKENDS: &[&str] = &["auto", "windows", "tesseract", "vision", "off"];
+pub const BACKENDS: &[&str] = &["auto", "paddle", "paddle-vlm", "windows", "tesseract", "vision", "off"];
 
-/// Backends usable on this machine, best first.
+/// Backends usable on this machine, best first (PaddleOCR-VL when its server answers).
+pub fn available_with(settings: &Settings) -> Vec<&'static str> {
+    let mut v = vec![];
+    if crate::paddle::reachable(&settings.paddle_url) {
+        v.push("paddle");
+    } else if crate::paddle::reachable(&settings.paddle_vlm_url) && (cfg!(windows) || tesseract_path().is_some()) {
+        v.push("paddle-vlm");
+    }
+    v.extend(available());
+    v
+}
+
+/// Local backends, best first.
 pub fn available() -> Vec<&'static str> {
     let mut v = vec![];
     if cfg!(windows) {
@@ -218,6 +230,8 @@ pub fn ocr_project(p: &mut Project, engine: &PdfEngine, backend: &str, settings:
         .collect();
     let dpi = 300.0;
     let (mut pages, mut blocks) = (0, 0);
+    // probe the PaddleOCR-VL servers once, not per page
+    let auto_order = if matches!(backend, "auto" | "") && !scans.is_empty() { available_with(settings) } else { vec![] };
     for (i, pno) in scans.iter().enumerate() {
         progress(i, scans.len());
         let part = p.doc.parts.iter().find(|x| x.name == format!("page:{pno}")).ok_or_else(|| anyhow!("page {pno}"))?;
@@ -225,13 +239,88 @@ pub fn ocr_project(p: &mut Project, engine: &PdfEngine, backend: &str, settings:
         let img = engine.render_region(&p.original, *pno, [0.0, 0.0, w, h], dpi)?;
         let mut png = std::io::Cursor::new(Vec::new());
         image::DynamicImage::ImageRgba8(img.clone()).write_to(&mut png, image::ImageFormat::Png)?;
-        let (lines, used) = recognize(png.get_ref(), img.width(), img.height(), &p.doc.src_lang, backend, settings)?;
         let k = 72.0 / dpi;
-        let pt: Vec<OcrText> =
-            lines.into_iter().map(|l| OcrText { text: l.text, bbox: [l.bbox[0] * k, l.bbox[1] * k, l.bbox[2] * k, l.bbox[3] * k], conf: l.conf }).collect();
-        blocks += pdf::add_ocr_blocks(&mut p.doc, *pno, &pt, &img, dpi, used);
+        let order: Vec<&'static str> = match backend {
+            "auto" | "" => auto_order.clone(),
+            "paddle" => vec!["paddle"],
+            "paddle-vlm" => vec!["paddle-vlm"],
+            "windows" => vec!["windows"],
+            "tesseract" => vec!["tesseract"],
+            "vision" => vec!["vision"],
+            other => bail!("unknown OCR backend {other}; one of {}", BACKENDS.join(", ")),
+        };
+        let mut done = false;
+        let mut last = anyhow!("no OCR backend available");
+        for b in order {
+            match b {
+                "paddle" => match crate::paddle::layout_parsing(&settings.paddle_url, png.get_ref()) {
+                    Ok(raw) if !raw.is_empty() => {
+                        let regions = crate::paddle::to_layout_regions(raw, k);
+                        blocks += pdf::add_layout_blocks(&mut p.doc, *pno, &regions, &img, dpi, "PaddleOCR-VL-1.8");
+                        done = true;
+                    }
+                    Ok(_) => last = anyhow!("PaddleOCR-VL: no regions"),
+                    Err(e) => last = e,
+                },
+                "paddle-vlm" => {
+                    // boxes from a local engine, text from PaddleOCR-VL per block
+                    let local: Vec<&str> = available().into_iter().filter(|x| *x == "windows" || *x == "tesseract").collect();
+                    let Some((lines, _)) = local.iter().find_map(|l| recognize(png.get_ref(), img.width(), img.height(), &p.doc.src_lang, l, settings).ok())
+                    else {
+                        last = anyhow!("paddle-vlm needs Windows OCR or Tesseract to find text boxes");
+                        continue;
+                    };
+                    let pt: Vec<OcrText> = lines
+                        .into_iter()
+                        .map(|l| OcrText { text: l.text, bbox: [l.bbox[0] * k, l.bbox[1] * k, l.bbox[2] * k, l.bbox[3] * k], conf: l.conf })
+                        .collect();
+                    let part_idx = p.doc.parts.iter().position(|x| x.name == format!("page:{pno}")).unwrap();
+                    let before = p.doc.parts[part_idx].blocks.len();
+                    blocks += pdf::add_ocr_blocks(&mut p.doc, *pno, &pt, &img, dpi, "PaddleOCR-VL-1.8 (recogniser)");
+                    for b in p.doc.parts[part_idx].blocks[before..].iter_mut() {
+                        let Some(bb) = b.bbox else { continue };
+                        let pad = 3.0;
+                        let px = |v: f32| (v / k).max(0.0) as u32;
+                        let (x0, y0) = (px(bb[0] - pad).min(img.width() - 1), px(bb[1] - pad).min(img.height() - 1));
+                        let (x1, y1) = (px(bb[2] + pad).min(img.width()), px(bb[3] + pad).min(img.height()));
+                        let crop = image::imageops::crop_imm(&img, x0, y0, (x1 - x0).max(1), (y1 - y0).max(1)).to_image();
+                        let mut c = std::io::Cursor::new(Vec::new());
+                        if image::DynamicImage::ImageRgba8(crop).write_to(&mut c, image::ImageFormat::Png).is_err() {
+                            continue;
+                        }
+                        match crate::paddle::vlm_read(&settings.paddle_vlm_url, &settings.paddle_vlm_model, c.get_ref(), "OCR:") {
+                            Ok(t) if t.chars().any(|ch| ch.is_alphanumeric()) => pdf::set_block_source(b, &t.replace('\n', " ")),
+                            Ok(_) => {}
+                            Err(e) => {
+                                last = e;
+                                break;
+                            }
+                        }
+                    }
+                    done = true;
+                }
+                _ => match recognize(png.get_ref(), img.width(), img.height(), &p.doc.src_lang, b, settings) {
+                    Ok((lines, used)) => {
+                        let pt: Vec<OcrText> = lines
+                            .into_iter()
+                            .map(|l| OcrText { text: l.text, bbox: [l.bbox[0] * k, l.bbox[1] * k, l.bbox[2] * k, l.bbox[3] * k], conf: l.conf })
+                            .collect();
+                        blocks += pdf::add_ocr_blocks(&mut p.doc, *pno, &pt, &img, dpi, used);
+                        done = true;
+                    }
+                    Err(e) => last = e,
+                },
+            }
+            if done {
+                break;
+            }
+        }
+        if !done {
+            return Err(last);
+        }
         pages += 1;
     }
     progress(scans.len(), scans.len());
+    pdf::classify_ocr_bands(&mut p.doc);
     Ok((pages, blocks))
 }

@@ -51,8 +51,9 @@ Gemini, Claude, локальні моделі, Trados чи memoQ) бачать �
 | Що | Як у td.cat 0.1 |
 |---|---|
 | **PDF, режим A (перезбірка)** | IR → семантична модель (заголовки за рівнями, абзаци, списки, таблиці, рисунки, лінійки, колонтитул, нумерація сторінок, порядок читання з урахуванням колонок) → Typst → новий PDF. Вирівнювання, переноси за українськими правилами, RTL, нові сторінки, якщо переклад довший. Рисунки вирізаються з перекладеного накладення, тож підписи всередині діаграм уже перекладені. Typst вбудовано, зовнішніх програм не треба. |
+| **Перезбірка без перекладу** | Той самий конвеєр для оригінального тексту: чистий PDF з перетіканням, скан → текстовий PDF, DOCX чи PPTX, конвертація між форматами. Меню **Вихід → Без перекладу**, `tdcat rebuild --source`, MCP `rebuild` з `source_only`. |
 | **Три виходи з одного IR** | PDF (A або B), редагований DOCX (flow: стилі, списки, таблиці, рисунки, колонтитули, номери сторінок), DOCX і PPTX фіксованої верстки (сторінка без тексту як тло + текстові рамки, «сторінка = слайд»), PNG/JPEG кожної сторінки, вихідний код Typst. |
-| **Скани** | OCR: вбудований OCR Windows (Windows.Media.Ocr), Tesseract, якщо встановлено, або візуальна модель обраного провайдера (Gemini, Claude, Ollama, OpenAI). Колір тексту й тла береться зі скану; під час накладення фон зафарбовує вихідний текст, і переклад набирається поверх. Окремо: «пошуковий» PDF з невидимим шаром тексту. |
+| **Скани** | OCR: [PaddleOCR-VL-1.8](docs/paddleocr-vl.md) (рамки, типи областей, порядок читання й таблиці від PP-DocLayoutV4, текст від розпізнавача 0.9B; сервер у Docker/WSL2 чи в мережі), вбудований OCR Windows (Windows.Media.Ocr), Tesseract, якщо встановлено, або візуальна модель обраного провайдера (Gemini, Claude, Ollama, OpenAI). Зображення на скані знаходяться й зберігаються як рисунки; колонтитули й номери сторінок розпізнаються. Колір тексту й тла береться зі скану; під час накладення фон зафарбовує вихідний текст, і переклад набирається поверх. Окремо: «пошуковий» PDF з невидимим шаром тексту. |
 | **Препрес** | Перевірка: вбудовані шрифти, роздільність зображень, колірні простори, TrimBox/BleedBox, OutputIntent. Виліт (bleed) з TrimBox/BleedBox. CMYK і PDF/X-3 через Ghostscript, якщо він встановлений. |
 | **PDF, режим B (накладення)** | Overlay: оригінальний PDF лишається, видаляються лише текстові об'єкти перекладених блоків, переклад набирається в ті самі bbox. Векторна графіка, растри, колірні простори й прозорість не перезбираються. |
 | Підгонка довжини | Спершу оригінальний кегль у bbox; далі розширення в білий простір (праворуч до межі тексту чи найближчого об'єкта, донизу до наступного блоку чи графіки); далі бінарний пошук кегля, не нижче 85 % оригіналу. Переповнення стає FAIL у QA. |
@@ -145,8 +146,13 @@ tdcat translate contract.docx -p ollama:qwen3:14b --glossary 1,3
 tdcat translate report.pdf -p deepl --mode A --also docx,pptx-fixed,png
 tdcat rebuild report.pdf -f docx-fixed      # pdf-a | pdf-b | docx | docx-fixed | pptx-fixed | png | jpg | typ | pdf-ocr | pdf-x | pdf-cmyk
 
-# скани: OCR автоматично (Windows OCR → Tesseract → візуальна модель) або вибір рушія
+# скани: OCR автоматично (PaddleOCR-VL → Windows OCR → Tesseract → візуальна модель) або вибір рушія
 tdcat translate scan.pdf -p gemini --ocr vision --also pdf-ocr
+tdcat --ocr paddle --paddle-url http://127.0.0.1:8080 translate scan.pdf -p deepl --mode A
+
+# перезбірка без перекладу: скан → текстовий DOCX, чистий PDF з перетіканням
+tdcat rebuild scan.pdf -f docx --source
+tdcat rebuild report.pdf -f pdf-a --source
 
 # препрес
 tdcat preflight report.uk.pdf --bleed 3
@@ -324,7 +330,10 @@ written in Rust (egui GUI, CLI and an MCP server) with a CAT core.
   (reflow, Ukrainian hyphenation, tables, figures cut from the translated overlay, new pages when the
   text grows); mode B overlays the translation in the original boxes. One IR also yields an editable
   DOCX, fixed-layout DOCX/PPTX, PNG/JPEG pages and Typst source.
-- **Scans and print:** OCR through Windows OCR, Tesseract or a vision model, background-matched cover
+- **Rebuild without translation:** the same pipeline for the original text (clean reflowed PDF,
+  scan → text PDF/DOCX/PPTX, format conversion): Output → Without translation, `tdcat rebuild --source`.
+- **Scans and print:** OCR through PaddleOCR-VL-1.8 (layout boxes, labels, reading order, tables;
+  served over HTTP, see docs/paddleocr-vl.md), Windows OCR, Tesseract or a vision model, background-matched cover
   for scanned text, searchable PDF; preflight, bleed, CMYK and PDF/X-3 through Ghostscript.
 - **PDF overlay (mode B):** the original PDF is kept; only text objects of translated blocks are
   replaced in the same bounding boxes. Text first grows into white space, then shrinks (never below

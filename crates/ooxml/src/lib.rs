@@ -441,6 +441,9 @@ fn kind_for(p: &Elem, para: &Para, w: &Walk) -> BlockKind {
             if v.contains("caption") {
                 return BlockKind::Caption;
             }
+            if v.starts_with("list") || v.contains("bullet") || v.contains("number") || v.contains("список") {
+                return BlockKind::ListItem;
+            }
         }
         if ppr.contains("w:numPr") {
             return BlockKind::ListItem;

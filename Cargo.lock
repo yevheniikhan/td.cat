@@ -5403,7 +5403,7 @@ dependencies = [
 
 [[package]]
 name = "tdcat"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -5423,7 +5423,7 @@ dependencies = [
 
 [[package]]
 name = "tdcat-cat"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -5435,12 +5435,13 @@ dependencies = [
 
 [[package]]
 name = "tdcat-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
  "hex",
  "image",
+ "pdfium-render",
  "reqwest",
  "serde",
  "serde_json",
@@ -5459,7 +5460,7 @@ dependencies = [
 
 [[package]]
 name = "tdcat-ir"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "hex",
@@ -5471,7 +5472,7 @@ dependencies = [
 
 [[package]]
 name = "tdcat-mcp"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "serde",
@@ -5483,7 +5484,7 @@ dependencies = [
 
 [[package]]
 name = "tdcat-ooxml"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "quick-xml 0.42.0",
@@ -5496,7 +5497,7 @@ dependencies = [
 
 [[package]]
 name = "tdcat-pdf"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "hypher",
@@ -5512,7 +5513,7 @@ dependencies = [
 
 [[package]]
 name = "tdcat-providers"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -5525,7 +5526,7 @@ dependencies = [
 
 [[package]]
 name = "tdcat-qa"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "once_cell",
@@ -5538,7 +5539,7 @@ dependencies = [
 
 [[package]]
 name = "tdcat-rebuild"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "image",
@@ -5554,7 +5555,7 @@ dependencies = [
 
 [[package]]
 name = "tdcat-segment"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "once_cell",
@@ -5564,7 +5565,7 @@ dependencies = [
 
 [[package]]
 name = "tdcat-store"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "chrono",

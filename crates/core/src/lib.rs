@@ -29,6 +29,7 @@ pub use tdcat_rebuild as rebuild;
 
 pub mod ocr;
 pub mod paddle;
+pub mod verify;
 pub use tdcat_store as store;
 
 /// User settings (stored as JSON next to the database).
@@ -536,6 +537,40 @@ pub fn export_source(p: &Project, fmt: &str, out: &Path, engine: Option<&pdf::Pd
     s.tgt_lang = s.src_lang.clone();
     s.quote_policy = "preserve".into();
     export_as(&source_view(p), fmt, out, engine, &s, dpi)
+}
+
+/// A rebuild with its verification.
+pub struct Checked {
+    pub pdf: Vec<u8>,
+    pub typst: String,
+    pub check: verify::RebuildCheck,
+    pub report_html: String,
+}
+
+/// The main workflow: rebuild the document into a clean new layout (mode A) and verify the
+/// result: completeness, reading order, figures, overflow, orphan headings, type sizes and
+/// reproducibility (the model is compiled twice and the bytes compared). `translated = false`
+/// rebuilds the original text; `true` uses the translation in the IR.
+pub fn rebuild_checked(p: &Project, engine: &pdf::PdfEngine, settings: &Settings, translated: bool) -> Result<Checked> {
+    let view;
+    let (q, s) = if translated {
+        (p, settings.clone())
+    } else {
+        view = source_view(p);
+        let mut s = settings.clone();
+        s.tgt_lang = s.src_lang.clone();
+        s.quote_policy = "preserve".into();
+        (&view, s)
+    };
+    let m = rebuild_model(q, Some(engine), &s)?;
+    let (pdf, typst) = rebuild::typst_out::render_pdf(&m)?;
+    let (again, _) = rebuild::typst_out::render_pdf(&m)?;
+    let pages_source = if p.doc.kind == DocKind::Pdf { p.doc.parts.iter().filter(|x| x.kind == PartKind::Page).count() } else { 0 };
+    let check = verify::check(engine, &m, &pdf, pages_source, pdf == again)?;
+    let title = p.path.file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_default();
+    let original = if p.doc.kind == DocKind::Pdf { Some(p.original.as_slice()) } else { None };
+    let report_html = verify::report_html(engine, &check, &title, original, &pdf);
+    Ok(Checked { pdf, typst, check, report_html })
 }
 
 /// Output formats of [`export_as`].

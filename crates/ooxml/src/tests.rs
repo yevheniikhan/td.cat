@@ -39,7 +39,7 @@ pub fn sample_pptx() -> Vec<u8> {
     let slide = r#"<?xml version="1.0" encoding="UTF-8"?>
 <p:sld xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"><p:cSld><p:spTree>
 <p:sp><p:nvSpPr><p:cNvPr id="2" name="Title"/><p:cNvSpPr/><p:nvPr><p:ph type="title"/></p:nvPr></p:nvSpPr><p:spPr><a:xfrm><a:off x="100" y="200"/><a:ext cx="3000" cy="400"/></a:xfrm></p:spPr><p:txBody><a:bodyPr/><a:p><a:r><a:rPr lang="en-US" b="1"/><a:t>Sustainable forests</a:t></a:r></a:p></p:txBody></p:sp>
-<p:sp><p:nvSpPr><p:cNvPr id="3" name="Body"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:p><a:pPr lvl="1"/><a:r><a:rPr lang="en-US"/><a:t>Certified area grew.</a:t></a:r><a:br><a:rPr lang="en-US"/></a:br><a:r><a:rPr lang="en-US" i="1"/><a:t>Source</a:t></a:r><a:r><a:rPr lang="en-US"/><a:t>: FSC</a:t></a:r><a:fld id="{X}" type="slidenum"><a:t>3</a:t></a:fld><a:endParaRPr lang="en-US"/></a:p></p:txBody></p:sp>
+<p:sp><p:nvSpPr><p:cNvPr id="3" name="Body"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:p><a:pPr lvl="1"/><a:r><a:rPr lang="en-US"/><a:t>Certified area grew.</a:t></a:r><a:br><a:rPr lang="en-US"/></a:br><a:r><a:rPr lang="en-US" i="1"/><a:t>Source</a:t></a:r><a:r><a:rPr lang="en-US"/><a:t>: Green Valley</a:t></a:r><a:fld id="{X}" type="slidenum"><a:t>3</a:t></a:fld><a:endParaRPr lang="en-US"/></a:p></p:txBody></p:sp>
 </p:spTree></p:cSld></p:sld>"#;
     zip_of(&[
         ("[Content_Types].xml", "<Types/>"),
@@ -130,7 +130,7 @@ fn pptx_extract_and_write() {
     assert_eq!(t.kind, BlockKind::Heading);
     assert_eq!(t.bbox, Some([100.0, 200.0, 3100.0, 600.0]));
     let b = &d.parts[0].blocks[1];
-    assert_eq!(b.source(), "Certified area grew.<x id=\"1\"/><g id=\"2\">Source</g>: FSC<x id=\"3\"/>");
+    assert_eq!(b.source(), "Certified area grew.<x id=\"1\"/><g id=\"2\">Source</g>: Green Valley<x id=\"3\"/>");
     d.parts[0].blocks[0].segments[0].target = Some("Сталі ліси".into());
     let b = &mut d.parts[0].blocks[1];
     for s in b.segments.iter_mut() {

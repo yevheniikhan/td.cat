@@ -24,6 +24,7 @@ sha2.workspace = true
 hex.workspace = true
 image.workspace = true
 reqwest.workspace = true
+pdfium-render.workspace = true
 base64 = "0.22"
 
 [target.'cfg(windows)'.dependencies]

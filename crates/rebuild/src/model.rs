@@ -61,6 +61,10 @@ pub enum Item {
         page: usize,
         bbox: [f32; 4],
     },
+    /// Figure or table caption: joined to the neighbouring figure in the rebuild.
+    Caption {
+        text: Rich,
+    },
     Rule,
     /// A block kept exactly as in the source (codes, formulas…).
     Verbatim {
@@ -317,8 +321,17 @@ pub fn build_model(doc: &Document, engine: Option<&PdfEngine>, figure_source: Op
 
     // Margins from the body text area.
     let mut area = [f32::MAX, f32::MAX, f32::MIN, f32::MIN];
-    let mut header = None;
-    let mut footer = None;
+    // DOCX headers/footers live in their own parts: first non-empty one is the running text.
+    let part_text = |k: PartKind| {
+        doc.parts
+            .iter()
+            .filter(|p| p.kind == k)
+            .flat_map(|p| p.blocks.iter())
+            .find(|b| b.translate != Translate::No || b.segments.iter().any(|s| !s.source.is_empty()))
+            .map(|b| block_rich(doc, b))
+    };
+    let mut header = if doc.kind == DocKind::Docx { part_text(PartKind::Header) } else { None };
+    let mut footer = if doc.kind == DocKind::Docx { part_text(PartKind::Footer) } else { None };
     let mut page_numbers = false;
     let mut justified = (0usize, 0usize);
     for (_, b) in doc.blocks() {
@@ -491,6 +504,10 @@ pub fn build_model(doc: &Document, engine: Option<&PdfEngine>, figure_source: Op
                         items.push(Item::ListItem { text: rich, ordered: false, level: 0, size });
                         continue;
                     }
+                    if b.kind == BlockKind::Caption || is_caption_text(&b.source()) {
+                        items.push(Item::Caption { text: rich });
+                        continue;
+                    }
                     let align = if is_justified(b) {
                         Align::Justify
                     } else {
@@ -554,6 +571,45 @@ pub fn build_model(doc: &Document, engine: Option<&PdfEngine>, figure_source: Op
         page_numbers,
         items,
     })
+}
+
+/// "Figure 1.", "Рис. 2", "Table 3:", "Таблиця 4 –" … at the start of a short block.
+fn is_caption_text(markup: &str) -> bool {
+    let t = seg::plain_text(markup);
+    let t = t.trim();
+    if t.chars().count() > 160 {
+        return false;
+    }
+    let low = t.to_lowercase();
+    ["figure", "fig.", "table", "chart", "рисунок", "рис.", "таблиця", "табл.", "діаграма", "abbildung", "tabelle", "rysunek", "tabela"]
+        .iter()
+        .any(|p| low.starts_with(p))
+}
+
+/// The texts a faithful rebuild must contain, in reading order (verification input).
+pub fn expected_texts(m: &Model) -> Vec<(&'static str, String)> {
+    let mut out = vec![];
+    for it in &m.items {
+        match it {
+            Item::Heading { text, .. } => out.push(("heading", text.plain())),
+            Item::Para { text, .. } => out.push(("paragraph", text.plain())),
+            Item::ListItem { text, .. } => out.push(("list item", text.plain())),
+            Item::Caption { text } => out.push(("caption", text.plain())),
+            Item::Verbatim { text, .. } => out.push(("kept text", text.clone())),
+            Item::Table { rows, .. } => {
+                for r in rows {
+                    for c in r {
+                        for p in c {
+                            out.push(("table cell", p.plain()));
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    out.retain(|(_, t)| t.chars().any(|c| c.is_alphanumeric()));
+    out
 }
 
 pub fn is_rtl(lang: &str) -> bool {

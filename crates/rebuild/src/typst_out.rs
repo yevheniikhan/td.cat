@@ -14,21 +14,42 @@ use typst::utils::LazyHash;
 use typst::{Library, LibraryExt, World};
 use typst_kit::fonts::FontStore;
 
-/// Fonts are scanned once per process (system scan is slow on Windows).
+/// Fonts bundled into td.cat (PT Serif, PT Sans: ParaType, OFL 1.1) plus Typst's own
+/// (DejaVu Sans Mono, New Computer Modern for maths). Only these are used by default, so the
+/// same IR gives byte-identical PDFs on every machine.
+pub const BUNDLED_FONTS: &[&[u8]] = &[
+    include_bytes!("../../../assets/fonts/PTSerif_400Regular.ttf"),
+    include_bytes!("../../../assets/fonts/PTSerif_400Regular_Italic.ttf"),
+    include_bytes!("../../../assets/fonts/PTSerif_700Bold.ttf"),
+    include_bytes!("../../../assets/fonts/PTSerif_700Bold_Italic.ttf"),
+    include_bytes!("../../../assets/fonts/PTSans_400Regular.ttf"),
+    include_bytes!("../../../assets/fonts/PTSans_400Regular_Italic.ttf"),
+    include_bytes!("../../../assets/fonts/PTSans_700Bold.ttf"),
+    include_bytes!("../../../assets/fonts/PTSans_700Bold_Italic.ttf"),
+];
+
+static SYSTEM_FONTS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Allow system fonts (original typefaces) at the cost of reproducibility across machines.
+/// Must be set before the first rebuild in the process.
+pub fn use_system_fonts(on: bool) {
+    SYSTEM_FONTS.store(on, std::sync::atomic::Ordering::SeqCst);
+}
+
 fn fonts() -> &'static FontStore {
     static STORE: OnceLock<FontStore> = OnceLock::new();
     STORE.get_or_init(|| {
         let mut s = FontStore::new();
-        if let Ok(exe) = std::env::current_exe() {
-            if let Some(d) = exe.parent() {
-                let dir = d.join("fonts");
-                if dir.exists() {
-                    s.extend(typst_kit::fonts::scan(&dir));
-                }
-            }
+        for b in BUNDLED_FONTS {
+            s.extend(Font::iter(Bytes::new(*b)).map(|f| {
+                let info = f.info().clone();
+                (f, info)
+            }));
         }
-        s.extend(typst_kit::fonts::system());
         s.extend(typst_kit::fonts::embedded());
+        if SYSTEM_FONTS.load(std::sync::atomic::Ordering::SeqCst) {
+            s.extend(typst_kit::fonts::system());
+        }
         s
     })
 }
@@ -152,61 +173,107 @@ fn color(c: &Option<[u8; 3]>) -> Option<String> {
     c.map(|[r, g, b]| format!("rgb({r}, {g}, {b})"))
 }
 
+/// The rebuild's design system: one body size, a fixed heading scale, spacing in em, margins
+/// on a 2 mm grid, bundled typefaces. Every value derives from the model alone, so the same
+/// document always gives the same layout.
+#[derive(Clone, Debug)]
+pub struct Design {
+    pub body: f32,
+    pub scale: [f32; 4],
+    pub margins: [f32; 4],
+    pub body_font: &'static str,
+    pub head_font: &'static str,
+}
+
+impl Design {
+    pub fn of(m: &Model) -> Design {
+        // documents: 9–12.5 pt; slides and other landscape pages scale with the page height
+        let slide = m.page_w > m.page_h;
+        let max = if slide { (m.page_h / 22.0).max(12.5) } else { 12.5 };
+        let base = if slide { m.body_size.max(m.page_h / 26.0) } else { m.body_size };
+        let body = ((base * 2.0).round() / 2.0).clamp(9.0, max);
+        let mm2 = 72.0 / 25.4 * 2.0;
+        let snap = |v: f32| ((v / mm2).round() * mm2).clamp(42.5, 85.0);
+        Design {
+            body,
+            scale: [body * 1.75, body * 1.4, body * 1.18, body * 1.05],
+            margins: [snap(m.margins[0]), snap(m.margins[1]), snap(m.margins[2]), snap(m.margins[3])],
+            body_font: if m.serif { "PT Serif" } else { "PT Sans" },
+            head_font: "PT Sans",
+        }
+    }
+    /// Paragraph sizes snap to two steps: body, or small (notes, footnotes).
+    fn text_size(&self, s: f32) -> Option<f32> {
+        if s < self.body * 0.9 {
+            Some((self.body * 0.85 * 2.0).round() / 2.0)
+        } else {
+            None
+        }
+    }
+}
+
 /// Generate the Typst source and the asset table (figures).
 pub fn to_typst(m: &Model) -> (String, Vec<(String, Vec<u8>)>) {
+    let d = Design::of(m);
     let mut src = String::new();
     let mut assets = vec![];
-    let fonts = if m.serif {
-        r#"("Times New Roman", "Liberation Serif", "Tinos", "PT Serif", "Noto Serif", "DejaVu Serif", "Libertinus Serif")"#
-    } else {
-        r#"("Arial", "Liberation Sans", "Arimo", "Segoe UI", "PT Sans", "Noto Sans", "DejaVu Sans", "Libertinus Serif")"#
-    };
-    let hint = m.font_hint.split(['-', ',']).next().unwrap_or("").trim();
-    let fonts = if !hint.is_empty() && !hint.contains(' ') && hint.chars().all(|c| c.is_ascii_alphanumeric()) {
-        format!("({}, {}", str_lit(hint), &fonts[1..])
-    } else {
-        fonts.to_string()
-    };
-    src.push_str(&format!("#set document(title: {})\n", str_lit(&m.title)));
+    let lang = m.lang.split(['-', '_']).next().unwrap_or("uk");
+    src.push_str(&format!("#set document(title: {}, date: none)\n", str_lit(&m.title)));
     let header = m
         .header
         .as_ref()
-        .map(|h| format!("header: align(left, text(size: {:.1}pt, fill: rgb(110,110,110))[{}]),", m.body_size * 0.8, rich_to_typst(h)))
+        .map(|h| {
+            format!(
+                "header: [ #set text(size: {:.1}pt, fill: luma(110), font: \"{}\"); {} #v(-0.55em) #line(length: 100%, stroke: 0.4pt + luma(170)) ],",
+                d.body * 0.8,
+                d.head_font,
+                rich_to_typst(h)
+            )
+        })
         .unwrap_or_default();
-    let footer = if m.page_numbers {
-        format!("numbering: \"1\", number-align: center,")
+    let footer = if m.page_numbers || m.footer.is_none() {
+        format!("footer: context align(center, text(size: {:.1}pt, fill: luma(90), counter(page).display(\"1\"))),", d.body * 0.8)
     } else {
-        m.footer.as_ref().map(|f| format!("footer: align(center, text(size: {:.1}pt)[{}]),", m.body_size * 0.8, rich_to_typst(f))).unwrap_or_default()
+        format!("footer: align(center, text(size: {:.1}pt, fill: luma(90))[{}]),", d.body * 0.8, rich_to_typst(m.footer.as_ref().unwrap()))
     };
     src.push_str(&format!(
-        "#set page(width: {:.2}pt, height: {:.2}pt, margin: (left: {:.1}pt, top: {:.1}pt, right: {:.1}pt, bottom: {:.1}pt), columns: {}, {} {})\n",
-        m.page_w, m.page_h, m.margins[0], m.margins[1], m.margins[2], m.margins[3], m.columns, header, footer
+        "#set page(width: {:.2}pt, height: {:.2}pt, margin: (left: {:.2}pt, top: {:.2}pt, right: {:.2}pt, bottom: {:.2}pt), columns: {}, {header} {footer})\n",
+        m.page_w, m.page_h, d.margins[0], d.margins[1], d.margins[2], d.margins[3], m.columns
     ));
-    let lang = m.lang.split(['-', '_']).next().unwrap_or("uk");
-    src.push_str(&format!("#set text(font: {fonts}, size: {:.2}pt, lang: {}, hyphenate: true, fallback: true)\n", m.body_size, str_lit(lang)));
-    src.push_str(&format!("#set par(justify: {}, leading: 0.62em, spacing: 0.9em)\n", m.justify));
-    src.push_str("#set heading(numbering: none)\n#show heading: set block(above: 1.2em, below: 0.6em)\n");
-    // Heading sizes from the document.
-    let mut seen = std::collections::BTreeMap::new();
+    src.push_str(&format!(
+        "#set text(font: (\"{}\", \"PT Sans\", \"New Computer Modern\"), size: {:.1}pt, lang: {}, hyphenate: true, fallback: true)\n",
+        d.body_font,
+        d.body,
+        str_lit(lang)
+    ));
+    src.push_str("#set par(justify: true, leading: 0.62em, spacing: 0.95em)\n");
+    src.push_str("#set heading(numbering: none)\n");
+    src.push_str(&format!("#show heading: set text(font: \"{}\", weight: \"bold\")\n", d.head_font));
+    src.push_str("#show heading: set block(above: 1.5em, below: 0.7em, sticky: true)\n");
+    let mut colours: std::collections::BTreeMap<u8, String> = Default::default();
     for it in &m.items {
-        if let Item::Heading { level, size, .. } = it {
-            seen.entry(*level).or_insert(*size);
+        if let Item::Heading { level, color: Some(c), .. } = it {
+            colours.entry(*level).or_insert_with(|| format!("rgb({}, {}, {})", c[0], c[1], c[2]));
         }
     }
-    for (lvl, size) in seen {
-        src.push_str(&format!("#show heading.where(level: {lvl}): set text(size: {size:.1}pt, weight: \"bold\")\n"));
+    for lvl in 1..=4u8 {
+        let fill = colours.get(&lvl).cloned().map(|c| format!(", fill: {c}")).unwrap_or_default();
+        src.push_str(&format!("#show heading.where(level: {lvl}): set text(size: {:.1}pt{fill})\n", d.scale[lvl as usize - 1]));
     }
-    src.push_str("#set list(indent: 0.6em)\n#set enum(indent: 0.6em)\n\n");
+    src.push_str("#set list(indent: 0.8em, body-indent: 0.5em, spacing: 0.55em)\n#set enum(indent: 0.8em, body-indent: 0.5em, spacing: 0.55em)\n");
+    src.push_str(&format!(
+        "#show figure.caption: set text(size: {:.1}pt, style: \"italic\", fill: luma(70))\n#set figure(gap: 0.7em, numbering: none)\n#show figure: set block(above: 1.2em, below: 1.2em, breakable: false)\n",
+        d.body * 0.85
+    ));
+    src.push_str("#set table(stroke: 0.4pt + luma(150), inset: (x: 5pt, y: 3.5pt))\n\n");
 
+    let avail = m.page_w - d.margins[0] - d.margins[2];
+    let col_w = if m.columns > 1 { (avail - 12.0) / m.columns as f32 } else { avail };
+    let mut used_caption = vec![false; m.items.len()];
     for (i, it) in m.items.iter().enumerate() {
         match it {
-            Item::Heading { level, text, color: c, .. } => {
-                let body = rich_to_typst(text);
-                let body = match color(c) {
-                    Some(col) => format!("#text(fill: {col})[{body}]"),
-                    None => body,
-                };
-                src.push_str(&format!("{} {}\n\n", "=".repeat(*level as usize), body));
+            Item::Heading { level, text, .. } => {
+                src.push_str(&format!("{} {}\n\n", "=".repeat((*level).clamp(1, 4) as usize), rich_to_typst(text)));
             }
             Item::Para { text, size, bold, italic, color: c, align, dir_rtl } => {
                 let mut body = rich_to_typst(text);
@@ -217,8 +284,8 @@ pub fn to_typst(m: &Model) -> (String, Vec<(String, Vec<u8>)>) {
                     body = format!("#emph[{body}]");
                 }
                 let mut args = vec![];
-                if (*size - m.body_size).abs() > 0.4 {
-                    args.push(format!("size: {size:.1}pt"));
+                if let Some(sz) = d.text_size(*size) {
+                    args.push(format!("size: {sz:.1}pt"));
                 }
                 if let Some(col) = color(c) {
                     args.push(format!("fill: {col}"));
@@ -232,49 +299,83 @@ pub fn to_typst(m: &Model) -> (String, Vec<(String, Vec<u8>)>) {
                 body = match align {
                     Align::Center => format!("#align(center)[{body}]"),
                     Align::Right => format!("#align(right)[{body}]"),
-                    Align::Justify if !m.justify => format!("#par(justify: true)[{body}]"),
-                    Align::Left if m.justify => format!("#par(justify: false)[{body}]"),
                     _ => body,
                 };
                 src.push_str(&body);
                 src.push_str("\n\n");
             }
-            Item::ListItem { text, ordered, level, size } => {
+            Item::ListItem { text, ordered, level, .. } => {
                 let mark = if *ordered { "+" } else { "-" };
-                let mut body = rich_to_typst(text);
-                if (*size - m.body_size).abs() > 0.4 {
-                    body = format!("#text(size: {size:.1}pt)[{body}]");
-                }
-                src.push_str(&format!("{}{} {}\n", "  ".repeat(*level as usize), mark, body));
+                src.push_str(&format!("{}{} {}\n", "  ".repeat(*level as usize), mark, rich_to_typst(text)));
                 if !matches!(m.items.get(i + 1), Some(Item::ListItem { .. })) {
                     src.push('\n');
                 }
             }
-            Item::Table { rows, size } => {
+            Item::Table { rows, .. } => {
                 let cols = rows.iter().map(|r| r.len()).max().unwrap_or(1).max(1);
-                src.push_str(&format!("#text(size: {:.1}pt)[#table(columns: {cols}, stroke: 0.5pt + rgb(128,128,128), inset: 4pt, align: left,\n", size));
-                for row in rows {
+                let caption = caption_near(m, i, &mut used_caption);
+                src.push_str(&format!(
+                    "#figure(kind: table, {}table(columns: {cols}, align: left,\n",
+                    caption.map(|c| format!("caption: [{c}], ")).unwrap_or_default()
+                ));
+                for (ri, row) in rows.iter().enumerate() {
                     for c in 0..cols {
                         let cell = row.get(c).map(|ps| ps.iter().map(rich_to_typst).collect::<Vec<_>>().join(" \\\n")).unwrap_or_default();
-                        src.push_str(&format!("  [{cell}],\n"));
+                        if ri == 0 && rows.len() > 1 {
+                            src.push_str(&format!("  [#strong[{cell}]],\n"));
+                        } else {
+                            src.push_str(&format!("  [{cell}],\n"));
+                        }
                     }
                 }
-                src.push_str(")]\n\n");
+                src.push_str("))\n\n");
             }
             Item::Figure { png, width_pt, .. } => {
                 let name = format!("/fig{i}.png");
                 assets.push((name.clone(), png.clone()));
-                let avail = m.page_w - m.margins[0] - m.margins[2];
-                let avail = if m.columns > 1 { avail / m.columns as f32 - 12.0 } else { avail };
-                let w = width_pt.min(avail);
-                src.push_str(&format!("#align(center, image({}, width: {w:.1}pt))\n\n", str_lit(&name)));
+                let w = width_pt.min(col_w);
+                let caption = caption_near(m, i, &mut used_caption);
+                src.push_str(&format!(
+                    "#figure(image({}, width: {w:.1}pt){})\n\n",
+                    str_lit(&name),
+                    caption.map(|c| format!(", caption: [{c}]")).unwrap_or_default()
+                ));
             }
-            Item::Rule => src.push_str("#line(length: 100%, stroke: 0.6pt + rgb(120,120,120))\n\n"),
-            Item::Verbatim { text, size } => src.push_str(&format!("#text(size: {size:.1}pt)[{}]\n\n", esc(text))),
+            Item::Caption { text } => {
+                if !used_caption[i] && !matches!(m.items.get(i + 1), Some(Item::Figure { .. } | Item::Table { .. })) {
+                    src.push_str(&format!(
+                        "#align(center, text(size: {:.1}pt, style: \"italic\", fill: luma(70))[{}])\n\n",
+                        d.body * 0.85,
+                        rich_to_typst(text)
+                    ));
+                    used_caption[i] = true;
+                }
+            }
+            Item::Rule => {
+                // a rule right under the running header duplicates the header's own line
+                let at_top = i == 0 || matches!(m.items.get(i.wrapping_sub(1)), Some(Item::PageBreak));
+                if !(at_top && m.header.is_some()) {
+                    src.push_str("#line(length: 100%, stroke: 0.5pt + luma(160))\n\n");
+                }
+            }
+            Item::Verbatim { text, .. } => src.push_str(&format!("#text(font: \"DejaVu Sans Mono\", size: {:.1}pt)[{}]\n\n", d.body * 0.9, esc(text))),
             Item::PageBreak => src.push_str("#pagebreak(weak: true)\n"),
         }
     }
     (src, assets)
+}
+
+/// The caption that belongs to the figure/table at `i`: the next item, else the previous one.
+fn caption_near(m: &Model, i: usize, used: &mut [bool]) -> Option<String> {
+    for j in [i + 1, i.wrapping_sub(1)] {
+        if let Some(Item::Caption { text }) = m.items.get(j) {
+            if !used[j] {
+                used[j] = true;
+                return Some(rich_to_typst(text));
+            }
+        }
+    }
+    None
 }
 
 /// Compile Typst source to PDF bytes.

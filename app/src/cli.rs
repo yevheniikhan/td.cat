@@ -81,15 +81,23 @@ enum Cmd {
         #[arg(long, value_delimiter = ',')]
         also: Vec<String>,
     },
-    /// Build another output from a translated project (*.tdcat.json) or a document: PDF mode A
-    /// (reflow), PDF mode B (overlay), DOCX flow/fixed, PPTX fixed, PNG/JPEG pages, Typst source
+    /// Main workflow: rebuild the document into a clean new layout and verify it (text coverage,
+    /// reading order, figures, overflow, orphan headings, type sizes, reproducibility), with a
+    /// side-by-side HTML report. Optionally translate first. With --format: another output.
     Rebuild {
         file: PathBuf,
-        /// pdf-a | pdf-b | docx | docx-fixed | pptx-fixed | png | jpg | typ
-        #[arg(short, long, default_value = "pdf-a")]
-        format: String,
+        /// Output PDF (default: <name>.rebuilt.pdf, or <name>.<lang>.pdf when translated)
         #[arg(short, long)]
         out: Option<PathBuf>,
+        /// Translate with this provider before rebuilding (deepl, gemini, claude, ollama, openai, pseudo…)
+        #[arg(short = 'p', long)]
+        translate: Option<String>,
+        /// Use the stored translation of this file (no new translation)
+        #[arg(long)]
+        use_translation: bool,
+        /// Other output instead of the checked PDF: pdf-b | docx | docx-fixed | pptx-fixed | png | jpg | typ | pdf-ocr | pdf-x | pdf-cmyk
+        #[arg(short, long)]
+        format: Option<String>,
         /// Raster resolution for png/jpg
         #[arg(long, default_value_t = 150.0)]
         dpi: f32,
@@ -97,9 +105,9 @@ enum Cmd {
         from: String,
         #[arg(long, default_value = "uk")]
         to: String,
-        /// Rebuild the original text without translating (clean reflowed PDF, scan → text PDF/DOCX, format conversion)
+        /// Allow system fonts (original typefaces); output may then differ between machines
         #[arg(long)]
-        source: bool,
+        system_fonts: bool,
     },
     /// Export for CAT tools (after TM pre-translation)
     Export {
@@ -497,33 +505,93 @@ fn run(cli: Cli) -> Result<()> {
                 println!("bleed {mm} mm: {}", out.display());
             }
         }
-        Cmd::Rebuild { file, format, out, dpi, from, to, source } => {
+        Cmd::Rebuild { file, out, translate, use_translation, format, dpi, from, to, system_fonts } => {
+            core::rebuild::typst_out::use_system_fonts(system_fonts);
             let e = engine(cli.pdfium.as_deref(), &settings);
             settings.src_lang = from;
             settings.tgt_lang = to;
             let mut p = Project::open(&file, e.as_ref(), &settings)?;
-            if !source && !file.to_string_lossy().ends_with(".tdcat.json") {
-                // a plain document: reuse the stored translation of the same file
-                let store = Store::open(&Store::default_path())?;
+            let store = Store::open(&Store::default_path())?;
+            let translated = translate.is_some() || use_translation || file.to_string_lossy().ends_with(".tdcat.json");
+            if use_translation {
                 core::incremental_reuse(&mut p, &store)?;
             }
-            let base = if source {
-                let stem = file.file_stem().unwrap_or_default().to_string_lossy().trim_end_matches(".tdcat").to_string();
-                file.with_file_name(format!("{stem}.{}.{}", p.doc.src_lang, file.extension().unwrap_or_default().to_string_lossy()))
-            } else {
-                p.default_output()
-            };
-            let out = out.unwrap_or_else(|| output_name(&base, &format));
-            let t = std::time::Instant::now();
-            let files = if source {
-                core::export_source(&p, &format, &out, e.as_ref(), &settings, dpi)?
-            } else {
-                core::export_as(&p, &format, &out, e.as_ref(), &settings, dpi)?
-            };
-            for f in &files {
-                println!("{}", f.display());
+            if let Some(spec) = &translate {
+                let mut pc = ProviderConfig::parse_spec(spec);
+                if pc.kind == settings.provider.kind {
+                    let model = pc.model.clone();
+                    pc = settings.provider.clone();
+                    if !model.is_empty() {
+                        pc.model = model;
+                    }
+                }
+                core::incremental_reuse(&mut p, &store)?;
+                core::apply_tm(&mut p, &store, &settings)?;
+                let prov = tdcat_providers::build(&pc)?;
+                let (terms, _) = core::glossary_terms(&store, &settings)?;
+                let mut cb = |d: usize, n: usize| eprint!("\rtranslating {d}/{n}");
+                let mut opts = TranslateOptions {
+                    glossary: terms,
+                    do_not_translate: core::dnt_terms(&store, &settings),
+                    protect_numbers: settings.protect_numbers,
+                    only_empty: true,
+                    only_ids: vec![],
+                    progress: Some(&mut cb),
+                    chunk: pc.batch.max(1),
+                };
+                let st = core::translate(&mut p, prov.as_ref(), &mut opts)?;
+                eprintln!("\r{}: {} sent, {} ok", prov.name(), st.sent, st.ok);
+                p.commit(&store, &format!("translate with {}", prov.name()))?;
             }
-            eprintln!("{} file(s) in {:.1} s", files.len(), t.elapsed().as_secs_f32());
+            let stem = file.file_stem().unwrap_or_default().to_string_lossy().trim_end_matches(".tdcat").to_string();
+            let t = std::time::Instant::now();
+            if let Some(fmt) = format {
+                let lang = if translated { &p.doc.tgt_lang } else { &p.doc.src_lang };
+                let base = file.with_file_name(format!("{stem}.{lang}.{}", file.extension().unwrap_or_default().to_string_lossy()));
+                let out = out.unwrap_or_else(|| output_name(&base, &fmt));
+                let files = if translated {
+                    core::export_as(&p, &fmt, &out, e.as_ref(), &settings, dpi)?
+                } else {
+                    core::export_source(&p, &fmt, &out, e.as_ref(), &settings, dpi)?
+                };
+                for f in &files {
+                    println!("{}", f.display());
+                }
+                eprintln!("{} file(s) in {:.1} s", files.len(), t.elapsed().as_secs_f32());
+                return Ok(());
+            }
+            let e = e.ok_or_else(|| anyhow::anyhow!("rebuild needs PDFium for verification (pdfium.dll next to tdcat.exe)"))?;
+            let r = core::rebuild_checked(&p, &e, &settings, translated)?;
+            let out =
+                out.unwrap_or_else(|| file.with_file_name(if translated { format!("{stem}.{}.pdf", p.doc.tgt_lang) } else { format!("{stem}.rebuilt.pdf") }));
+            std::fs::write(&out, &r.pdf)?;
+            let report = out.with_extension("check.html");
+            std::fs::write(&report, &r.report_html)?;
+            let c = &r.check;
+            println!("{}", out.display());
+            println!("report: {}", report.display());
+            println!(
+                "check: {}  text {:.2} %  order {:.2} %  pages {} → {}  figures {} → {}  sizes {:?}  reproducible {}  ({:.1} s)",
+                c.status,
+                c.coverage * 100.0,
+                c.order * 100.0,
+                c.pages_source,
+                c.pages_output,
+                c.figures_model,
+                c.figures_output,
+                c.type_sizes,
+                c.reproducible,
+                t.elapsed().as_secs_f32()
+            );
+            for i in &c.issues {
+                println!("  - {i}");
+            }
+            for m in c.missing.iter().take(10) {
+                println!("  missing {}: {}", m.kind, m.text);
+            }
+            if c.status != "PASS" {
+                std::process::exit(2);
+            }
         }
         Cmd::Export { file, format, out, from, to } => {
             let e = engine(cli.pdfium.as_deref(), &settings);

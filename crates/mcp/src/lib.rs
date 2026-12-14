@@ -48,7 +48,7 @@ pub fn tools() -> Vec<Value> {
         tool("glossary_lookup", "Glossary terms (selected glossaries in settings) that occur in a text.",
             json!({"text": {"type": "string"}}), &["text"]),
         tool("rebuild", "Assemble the translated file and return its path. Without `format`: the document's own format (PDF by the project mode, DOCX, PPTX). Formats: pdf-a (rebuild with reflow), pdf-b (overlay), docx (editable), docx-fixed, pptx-fixed, png, jpg, typ, pdf-ocr, pdf-x, pdf-cmyk.",
-            json!({"output": {"type": "string", "description": "optional output path"}, "format": {"type": "string"}, "source_only": {"type": "boolean", "description": "rebuild the original text without translation"}}), &[]),
+            json!({"output": {"type": "string", "description": "optional output path"}, "format": {"type": "string"}, "source_only": {"type": "boolean", "description": "rebuild the original text without translation (verified)"}, "check": {"type": "boolean", "description": "rebuild the translation and verify it"}}), &[]),
         tool("verify", "Run QA: hard gates (tags, locked blocks, quotes, empty, positions, glyphs) and soft checks. Returns the JSON report.",
             json!({}), &[]),
         tool("export_cat", "Export for CAT tools: xliff2 | xliff12 | sdlxliff | bilingual-docx | ir-xml | ir-json.",
@@ -160,6 +160,16 @@ impl Server {
                 let out = s("output").map(PathBuf::from);
                 let p = self.project.as_ref().ok_or_else(|| anyhow!("no document open"))?;
                 let source_only = a.get("source_only").and_then(|v| v.as_bool()).unwrap_or(false);
+                if s("format").is_none() && (source_only || a.get("check").and_then(|v| v.as_bool()).unwrap_or(false)) {
+                    // main workflow: rebuild + verification
+                    let e = self.engine.as_ref().ok_or_else(|| anyhow!("PDFium is needed"))?;
+                    let r = core::rebuild_checked(p, e, &self.settings, !source_only)?;
+                    let out = out.unwrap_or_else(|| p.path.with_extension(if source_only { "rebuilt.pdf" } else { "translated.pdf" }));
+                    std::fs::write(&out, &r.pdf)?;
+                    let report = out.with_extension("check.html");
+                    std::fs::write(&report, &r.report_html)?;
+                    return Ok(json!({"output": out.display().to_string(), "report": report.display().to_string(), "check": r.check}));
+                }
                 if source_only || s("format").is_some() {
                     let fmt = s("format").unwrap_or_else(|| "pdf-a".into());
                     let out = out.ok_or_else(|| anyhow!("output required with format"))?;

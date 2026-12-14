@@ -21,7 +21,7 @@ OUT = pathlib.Path(__file__).parent
 def make_docx():
     d = Document()
     sec = d.sections[0]
-    sec.header.paragraphs[0].text = "FSC Ukraine · Annual Forest Report 2026"
+    sec.header.paragraphs[0].text = "Green Valley Forestry · Annual Forest Report 2026"
     sec.footer.paragraphs[0].text = "Confidential draft"
     d.add_heading("Forest cover change in Kyiv region", level=1)
     p = d.add_paragraph("We computed ")
@@ -47,27 +47,27 @@ def make_docx():
     r = p.add_run("Figure 1. Forest districts of the region.")
     r.font.size = Pt(9)
     r.font.color.rgb = RGBColor(0x55, 0x55, 0x55)
-    d.add_paragraph("See https://ua.fsc.org for the full certification register.")
+    d.add_paragraph("See https://example.org/register for the full register.")
     d.save(OUT / "forestry_report.docx")
 
 
 def make_pptx():
     prs = Presentation()
     s = prs.slides.add_slide(prs.slide_layouts[0])
-    s.shapes.title.text = "Sustainable forests of Ukraine"
-    s.placeholders[1].text = "FSC certification in 2026"
+    s.shapes.title.text = "Sustainable forests"
+    s.placeholders[1].text = "Forest certification in 2026"
     s = prs.slides.add_slide(prs.slide_layouts[1])
     s.shapes.title.text = "Key results"
     body = s.placeholders[1].text_frame
     body.text = "Certified area grew by 12% in one year."
-    for line in ["Forest Districts improved stakeholder engagement.", "High conservation values were mapped."]:
+    for line in ["Forest Districts improved stakeholder engagement.", "Rare habitats were mapped."]:
         para = body.add_paragraph()
         para.text = line
         para.level = 1
     run = body.add_paragraph().add_run()
-    run.text = "Source: FSC Ukraine"
+    run.text = "Source: Green Valley Forestry"
     run.font.italic = True
-    s.notes_slide.notes_text_frame.text = "Mention the round table on EUDR."
+    s.notes_slide.notes_text_frame.text = "Mention the community round table."
     tb = s.shapes.add_textbox(Inches(6), Inches(6.5), Inches(3), Inches(0.5))
     tb.text_frame.text = "Draft for discussion"
     tb.text_frame.paragraphs[0].runs[0].font.size = PPt(12)

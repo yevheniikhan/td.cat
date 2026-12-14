@@ -41,6 +41,7 @@ jobs:
           Copy-Item docs/*.md "$dir/docs"
           Copy-Item pdfium/LICENSE "$dir/licenses/PDFium-LICENSE.txt" -ErrorAction SilentlyContinue
           Copy-Item packaging/fonts-README.txt "$dir/fonts/README.txt"
+          Copy-Item assets/fonts/OFL.txt "$dir/licenses/PT-Fonts-OFL.txt"
           Copy-Item fixtures/forestry_report.docx, fixtures/forest_slides.pptx, fixtures/forest_brochure.pdf "$dir/docs"
           Compress-Archive -Path $dir -DestinationPath "$dir.zip"
           "ZIP=$dir.zip" | Out-File -FilePath $env:GITHUB_ENV -Append

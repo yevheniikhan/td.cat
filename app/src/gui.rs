@@ -13,6 +13,8 @@ use tdcat_providers::ProviderConfig;
 use tdcat_segment as seg;
 
 mod extra;
+mod rebuild;
+use rebuild::{translate_job, Shown, Workspace};
 
 // Palette: paper and ink; gold (from the logo) for warnings, oxblood for errors. No rounding anywhere.
 const PAPER: Color32 = Color32::from_rgb(245, 243, 238);
@@ -220,6 +222,7 @@ enum Msg {
     Translated(Box<Project>, String),
     Built(Box<Project>, PathBuf, Vec<qa::LayoutInfo>, Option<Vec<u8>>),
     Exported(Box<Project>, Vec<PathBuf>, Option<Vec<u8>>),
+    Checked(Box<Project>, Box<core::Checked>, bool),
     Models(Vec<String>),
     Failed(Option<Box<Project>>, String),
 }
@@ -314,6 +317,13 @@ pub struct TdApp {
     concordance: Vec<(String, String, String)>,
     translated_pages: usize,
     paddle_status: Option<String>,
+    // main screen
+    workspace: Workspace,
+    shown: Option<Shown>,
+    shown_version: u64,
+    rb_page: usize,
+    rb_left: Option<((usize, u64, bool), egui::TextureHandle, [usize; 2])>,
+    rb_right: Option<((usize, u64, bool), egui::TextureHandle, [usize; 2])>,
 }
 
 impl TdApp {
@@ -384,6 +394,12 @@ impl TdApp {
             concordance: vec![],
             translated_pages: 0,
             paddle_status: None,
+            workspace: Workspace::Rebuild,
+            shown: None,
+            shown_version: 0,
+            rb_page: 0,
+            rb_left: None,
+            rb_right: None,
             mark: image::load_from_memory(include_bytes!("../../assets/mark.png")).ok().map(|i| {
                 let i = i.to_rgba8();
                 let size = [i.width() as usize, i.height() as usize];
@@ -464,33 +480,7 @@ impl TdApp {
         self.busy = Some(format!("{} · {}", self.tr("translate"), settings.provider.kind));
         std::thread::spawn(move || {
             let mut p = p;
-            let res = (|| -> anyhow::Result<String> {
-                let store = Store::open(&Store::default_path())?;
-                let prov = tdcat_providers::build(&settings.provider)?;
-                let txp = tx.clone();
-                let mut cb = move |d: usize, n: usize| {
-                    let _ = txp.send(Msg::Progress(d, n));
-                };
-                let mut opts = TranslateOptions {
-                    glossary: terms,
-                    do_not_translate: core::dnt_terms(&store, &settings),
-                    protect_numbers: settings.protect_numbers,
-                    only_empty: only_ids.is_empty(),
-                    only_ids,
-                    progress: Some(&mut cb),
-                    chunk: settings.provider.batch.max(1),
-                };
-                let st = core::translate(&mut p, prov.as_ref(), &mut opts)?;
-                p.commit(&store, &format!("translate with {}", prov.name()))?;
-                store.log_event(
-                    "user:gui",
-                    "document",
-                    &p.doc.sha256,
-                    "translate",
-                    &serde_json::json!({"provider": prov.name(), "sent": st.sent, "ok": st.ok}),
-                )?;
-                Ok(format!("{}: {} sent · {} ok · {} repaired · {} tag issues", prov.name(), st.sent, st.ok, st.repaired, st.tag_problems))
-            })();
+            let res = translate_job(&mut p, &settings, terms, only_ids, &tx);
             let _ = match res {
                 Ok(m) => tx.send(Msg::Translated(Box::new(p), m)),
                 Err(e) => tx.send(Msg::Failed(Some(Box::new(p)), format!("{e:#}"))),
@@ -556,6 +546,32 @@ impl TdApp {
                     self.rebuild_rows();
                     self.select(0);
                     self.logln(msg);
+                    self.shown = None;
+                    self.rb_left = None;
+                    self.rb_right = None;
+                    self.rb_page = 0;
+                    // main workflow: rebuild and verify straight away
+                    if self.workspace == Workspace::Rebuild && self.engine.is_some() {
+                        self.start_rebuild(false);
+                    }
+                }
+                Msg::Checked(p, c, translated) => {
+                    self.busy = None;
+                    self.project = Some(*p);
+                    self.rebuild_rows();
+                    self.shown_version += 1;
+                    let st = &c.check;
+                    self.logln(format!(
+                        "{} {}: {:.2} % · {} → {} · {}",
+                        t(self.lang, if translated { "rebuilt_tr" } else { "rebuilt_src" }),
+                        st.status,
+                        st.coverage * 100.0,
+                        st.pages_source,
+                        st.pages_output,
+                        &st.sha256[..12]
+                    ));
+                    self.shown = Some(Shown { checked: *c, translated, version: self.shown_version });
+                    self.rb_right = None;
                 }
                 Msg::Translated(p, msg) => {
                     self.busy = None;
@@ -753,6 +769,16 @@ impl TdApp {
             ui.label(RichText::new("td.cat").strong().size(16.0).color(INK));
             ui.add_space(4.0);
             ui.separator();
+            if has {
+                self.workspace_tabs(ui);
+                ui.separator();
+            }
+            if self.workspace == Workspace::Rebuild {
+                self.rebuild_bar(ui);
+                ui.separator();
+                self.more_menu(ui);
+                return;
+            }
             if ui.add_enabled(!busy, egui::Button::new(self.tr("open"))).clicked() {
                 self.open_dialog();
             }
@@ -815,42 +841,51 @@ impl TdApp {
             if ui.button(self.tr("glossaries")).clicked() {
                 self.show_glossaries = true;
             }
-            ui.menu_button("⋯", |ui| {
-                if ui.button(self.tr("settings")).clicked() {
-                    self.show_settings = true;
-                    ui.close();
-                }
-                ui.separator();
-                if ui.add_enabled(has, egui::Button::new(self.tr("blocks"))).clicked() {
-                    self.show_blocks = true;
-                    ui.close();
-                }
-                if ui.add_enabled(has, egui::Button::new(self.tr("versions"))).clicked() {
-                    self.show_versions = true;
-                    ui.close();
-                }
-                if ui.add_enabled(has, egui::Button::new(self.tr("preflight"))).clicked() {
-                    self.show_preflight = true;
-                    ui.close();
-                }
-                ui.separator();
-                if ui.button(self.tr("history")).clicked() {
-                    self.show_history = true;
-                    ui.close();
-                }
-                if ui.button(self.tr("about")).clicked() {
-                    self.show_about = true;
-                    ui.close();
-                }
-                ui.separator();
-                let other = if self.lang == Lang::Uk { "English interface" } else { "Українська мова інтерфейсу" };
-                if ui.button(other).clicked() {
-                    self.lang = if self.lang == Lang::Uk { Lang::En } else { Lang::Uk };
-                    self.settings.ui_lang = self.lang.code().into();
-                    let _ = self.settings.save();
-                    ui.close();
-                }
-            });
+            self.more_menu(ui);
+        });
+    }
+
+    fn more_menu(&mut self, ui: &mut egui::Ui) {
+        let has = self.project.is_some();
+        ui.menu_button("⋯", |ui| {
+            if ui.button(self.tr("glossaries")).clicked() {
+                self.show_glossaries = true;
+                ui.close();
+            }
+            if ui.button(self.tr("settings")).clicked() {
+                self.show_settings = true;
+                ui.close();
+            }
+            ui.separator();
+            if ui.add_enabled(has, egui::Button::new(self.tr("blocks"))).clicked() {
+                self.show_blocks = true;
+                ui.close();
+            }
+            if ui.add_enabled(has, egui::Button::new(self.tr("versions"))).clicked() {
+                self.show_versions = true;
+                ui.close();
+            }
+            if ui.add_enabled(has, egui::Button::new(self.tr("preflight"))).clicked() {
+                self.show_preflight = true;
+                ui.close();
+            }
+            ui.separator();
+            if ui.button(self.tr("history")).clicked() {
+                self.show_history = true;
+                ui.close();
+            }
+            if ui.button(self.tr("about")).clicked() {
+                self.show_about = true;
+                ui.close();
+            }
+            ui.separator();
+            let other = if self.lang == Lang::Uk { "English interface" } else { "Українська мова інтерфейсу" };
+            if ui.button(other).clicked() {
+                self.lang = if self.lang == Lang::Uk { Lang::En } else { Lang::Uk };
+                self.settings.ui_lang = self.lang.code().into();
+                let _ = self.settings.save();
+                ui.close();
+            }
         });
     }
 
@@ -2115,7 +2150,7 @@ impl eframe::App for TdApp {
                 ui.label(RichText::new(&self.status).small().color(INK2));
             });
         });
-        if self.project.is_some() || self.busy.is_some() {
+        if (self.project.is_some() || self.busy.is_some()) && self.workspace == Workspace::Segments {
             egui::Panel::left("left").default_size(280.0).min_size(240.0).resizable(true).show(ui, |ui| self.left_panel(ui));
             egui::Panel::right("right")
                 .default_size(340.0)
@@ -2145,6 +2180,10 @@ impl eframe::App for TdApp {
                         ui.label(RichText::new(t(self.lang, "pdfium_missing")).small().color(WARN));
                     }
                 });
+                return;
+            }
+            if self.workspace == Workspace::Rebuild {
+                self.rebuild_view(ui);
                 return;
             }
             egui::Panel::bottom("editor").resizable(true).default_size(210.0).show(ui, |ui| self.editor_panel(ui));

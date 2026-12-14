@@ -132,3 +132,26 @@ fn rebuild_without_translation() {
     let docx = core::export_source(&p, "docx", &dir.join("b.docx"), Some(&engine), &settings, 72.0).unwrap();
     assert!(std::fs::read(&docx[0]).unwrap().starts_with(b"PK"));
 }
+
+#[test]
+fn rebuild_is_complete_and_reproducible() {
+    // The main workflow on every fixture: all text present in order, figures kept, no overflow,
+    // and two independent rebuilds give byte-identical PDFs.
+    let Ok(engine) = PdfEngine::load(None) else { return };
+    let settings = Settings::default();
+    for name in ["forest_brochure.pdf", "forestry_report.docx", "forest_slides.pptx"] {
+        let dir = tempdir();
+        let src = dir.join(name);
+        std::fs::copy(fixture(name), &src).unwrap();
+        let p = Project::open(&src, Some(&engine), &settings).unwrap();
+        let a = core::rebuild_checked(&p, &engine, &settings, false).unwrap();
+        let c = &a.check;
+        assert_eq!(c.status, "PASS", "{name}: {:?}", c.issues);
+        assert!(c.coverage > 0.999 && c.order > 0.999, "{name}: {} {}", c.coverage, c.order);
+        assert!(c.reproducible, "{name}");
+        assert!(c.fonts.iter().all(|f| f.starts_with("PT ") || f.contains("DejaVu") || f.contains("Computer")), "{name}: {:?}", c.fonts);
+        let b = core::rebuild_checked(&Project::open(&src, Some(&engine), &settings).unwrap(), &engine, &settings, false).unwrap();
+        assert_eq!(a.check.sha256, b.check.sha256, "{name}: separate runs differ");
+        assert!(a.report_html.contains("PASS"));
+    }
+}

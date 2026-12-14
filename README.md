@@ -5,8 +5,8 @@
 <h1 align="center">td.cat</h1>
 
 <p align="center">
-  <b>Перекладач PDF, DOCX і PPTX зі збереженням верстки та CAT-ядром.</b><br>
-  Layout-preserving CAT translator for PDF, DOCX and PPTX. Rust, Windows, one folder, no Python.
+  <b>Перезбірка PDF, DOCX і PPTX у чисту відтворювану верстку з перевіркою, і переклад за потреби.</b><br>
+  Rebuild PDF, DOCX and PPTX into a clean, verified, reproducible layout, and translate when needed. Rust, Windows, one folder.
 </p>
 
 <p align="center">
@@ -16,17 +16,37 @@
   <img src="https://img.shields.io/badge/rust-1.95%2B-orange" alt="Rust 1.95+">
 </p>
 
-<p align="center"><img src="docs/img/gui-pdf.png" width="900" alt="td.cat: прев'ю PDF, сітка сегментів, редактор, інспектор блоку"></p>
+<p align="center"><img src="docs/img/gui-rebuild.png" width="900" alt="td.cat: оригінал і перезбірка поруч, вердикт перевірки внизу"></p>
 
-**td.cat** (translate document + computer-assisted translation) перекладає документи так, щоб результат
-виглядав як оригінал: ті самі сторінки, кольори, графіка, таблиці, колонтитули. Перекладачі (DeepL,
-Gemini, Claude, локальні моделі, Trados чи memoQ) бачать лише текст сегментів з непрозорими тегами;
-стилі, координати, лапки, списки й заблоковані блоки належать td.cat і відновлюються при збиранні.
+**td.cat** розбирає документ (PDF, скан, DOCX, PPTX) на структуру: заголовки, абзаци, списки, таблиці,
+рисунки, підписи, колонтитули, і **перезбирає** його в нову чисту верстку. Результат одразу
+**перевіряється**: весь текст на місці й у порядку читання, рисунки збережені, нічого не виходить за
+сторінку, заголовки не лишаються самі внизу сторінки, а дві незалежні збірки дають байт в байт
+однаковий PDF. Оригінал і перезбірку видно поруч, сторінка до сторінки; звіт перевірки зберігається в
+HTML. **Переклад** є необов'язковим кроком: «Перекласти й перезібрати» перекладає текст (DeepL, Gemini,
+Claude, локальні моделі, Trados чи memoQ через XLIFF) і перезбирає переклад у тій самій верстці з тією
+самою перевіркою.
 
-Програма реалізує технічну концепцію «PDF/DOCX/PPTX-перекладач» (грудень 2026): спільний проміжний
-формат (IR), два режими для PDF (B: накладення в ті самі рамки; A: повна перезбірка з перетіканням
-тексту), три виходи з одного IR (PDF, редагований DOCX, PPTX), скани з OCR, препрес, CAT-функціонал,
-глосарії, версіонування IR з відкатом, MCP-сервер і застосунок на Rust для Windows.
+### Як це працює
+
+1. **Відкрити** файл: td.cat одразу перезбирає й перевіряє його.
+2. Подивитися оригінал і перезбірку поруч; унизу вердикт: ПЕРЕВІРКУ ПРОЙДЕНО або перелік проблем.
+3. **Зберегти PDF** або взяти інший формат з меню **Вихід** (DOCX, PPTX, PNG, Typst).
+4. За потреби **Перекласти й перезібрати**; сегменти можна відредагувати на вкладці **Переклад**.
+
+### Чому результат повторюваний
+
+* верстку визначає дизайн-система, а не випадкові параметри: один кегль основного тексту (9–12,5 pt),
+  фіксована шкала заголовків (×1,75, ×1,4, ×1,18, ×1,05), відступи в em, поля на сітці 2 мм;
+* шрифти вбудовано в програму (PT Serif і PT Sans від ParaType, OFL), системні не використовуються,
+  тож на різних комп'ютерах однакові гліфи й переноси;
+* Typst вбудовано, PDF без дати створення; перевірка двічі компілює документ і порівнює SHA-256;
+* PDFium для рисунків постачається однієї версії (chromium/8179).
+
+Програма виросла з технічної концепції «PDF/DOCX/PPTX-перекладач» (грудень 2026): спільний проміжний
+формат (IR), два режими для PDF (A: перезбірка; B: накладення в ті самі рамки), кілька виходів з одного
+IR, скани з OCR (у тому числі PaddleOCR-VL-1.8), препрес, CAT-функціонал, глосарії, версіонування IR з
+відкатом, MCP-сервер.
 
 <p align="center"><img src="docs/img/modes-a-b.png" width="900" alt="Оригінал, режим B (накладення з переносами) і режим A (перезбірка через Typst)"></p>
 <p align="center"><sub>Оригінал · режим B: переклад у тих самих рамках, з українськими переносами · режим A: новий документ, текст перетікає, рисунки вирізано з перекладеного накладення</sub></p>
@@ -48,10 +68,11 @@ Gemini, Claude, локальні моделі, Trados чи memoQ) бачать �
 
 ## Можливості
 
-| Що | Як у td.cat 0.1 |
+| Що | Як у td.cat 0.2 |
 |---|---|
+| **Перевірка перезбірки** | Покриття тексту (кожен заголовок, абзац, пункт списку, клітинка, підпис має бути в результаті), порядок читання, рисунки, текст поза сторінкою, заголовки в кінці сторінки, кількість розмірів шрифту, вбудовані шрифти, відтворюваність (дві компіляції, SHA-256). HTML-звіт зі сторінками оригіналу й перезбірки поруч. У командному рядку код завершення 2, якщо перевірку не пройдено. |
 | **PDF, режим A (перезбірка)** | IR → семантична модель (заголовки за рівнями, абзаци, списки, таблиці, рисунки, лінійки, колонтитул, нумерація сторінок, порядок читання з урахуванням колонок) → Typst → новий PDF. Вирівнювання, переноси за українськими правилами, RTL, нові сторінки, якщо переклад довший. Рисунки вирізаються з перекладеного накладення, тож підписи всередині діаграм уже перекладені. Typst вбудовано, зовнішніх програм не треба. |
-| **Перезбірка без перекладу** | Той самий конвеєр для оригінального тексту: чистий PDF з перетіканням, скан → текстовий PDF, DOCX чи PPTX, конвертація між форматами. Меню **Вихід → Без перекладу**, `tdcat rebuild --source`, MCP `rebuild` з `source_only`. |
+| **Перезбірка без перекладу** | Основний режим: чистий PDF з перетіканням, скан → текстовий PDF, DOCX чи PPTX, конвертація між форматами. Кнопка **Перезібрати**, меню **Вихід → Без перекладу**, `tdcat rebuild`, MCP `rebuild` з `source_only`. |
 | **Три виходи з одного IR** | PDF (A або B), редагований DOCX (flow: стилі, списки, таблиці, рисунки, колонтитули, номери сторінок), DOCX і PPTX фіксованої верстки (сторінка без тексту як тло + текстові рамки, «сторінка = слайд»), PNG/JPEG кожної сторінки, вихідний код Typst. |
 | **Скани** | OCR: [PaddleOCR-VL-1.8](docs/paddleocr-vl.md) (рамки, типи областей, порядок читання й таблиці від PP-DocLayoutV4, текст від розпізнавача 0.9B; сервер у Docker/WSL2 чи в мережі), вбудований OCR Windows (Windows.Media.Ocr), Tesseract, якщо встановлено, або візуальна модель обраного провайдера (Gemini, Claude, Ollama, OpenAI). Зображення на скані знаходяться й зберігаються як рисунки; колонтитули й номери сторінок розпізнаються. Колір тексту й тла береться зі скану; під час накладення фон зафарбовує вихідний текст, і переклад набирається поверх. Окремо: «пошуковий» PDF з невидимим шаром тексту. |
 | **Препрес** | Перевірка: вбудовані шрифти, роздільність зображень, колірні простори, TrimBox/BleedBox, OutputIntent. Виліт (bleed) з TrimBox/BleedBox. CMYK і PDF/X-3 через Ghostscript, якщо він встановлений. |
@@ -101,17 +122,19 @@ Gemini, Claude, локальні моделі, Trados чи memoQ) бачать �
 
 ### Інтерфейс
 
-1. **Відкрити** (або перетягнути файл у вікно) PDF, DOCX чи PPTX. td.cat розбирає документ, підтягує
-   переклади з попередньої версії та 100 % збіги з TM.
-2. Обрати **сценарій** (DeepL, Gemini, Claude, Ollama, OpenAI-сумісний, Pseudo) і за потреби вказати ключ у
-   **Налаштуваннях**. Pseudo-переклад подовжує текст на 30 % без жодного API: зручно перевірити верстку.
-3. **Перекласти**: переклад усіх порожніх сегментів; **Перекласти виділений**: лише поточного.
-4. Редагувати в нижньому редакторі. Теги показано як `{1}жирне{/1}` і `{2/}`: їх треба зберегти.
-5. Обрати **режим** для PDF: **B** (накладення в ті самі рамки) або **A** (перезбірка з перетіканням).
-6. **Зібрати**: результат `назва.uk.pdf|docx|pptx` поруч з оригіналом і звіт QA. Меню **Вихід** дає інші
-   формати з того самого перекладу: DOCX (редагований чи фіксований), PPTX, PNG/JPEG, пошуковий PDF,
-   PDF/X. У меню **⋯**: **Блоки** (що перекладати і чому), **Версії** (відкат), **Препрес-перевірка**.
-7. Блок на сторінці можна пересунути, потягнувши за рамку, або змінити розмір за квадрат у куті.
+Вкладка **Перезбірка** (головна):
+
+1. **Відкрити** (або перетягнути файл у вікно) PDF, скан, DOCX чи PPTX. Перезбірка й перевірка
+   запускаються одразу.
+2. Ліворуч оригінал, праворуч перезбірка, сторінки гортаються разом. Унизу вердикт і числа: текст на
+   місці, порядок читання, сторінки, рисунки, розміри тексту, шрифти, відтворюваність, SHA-256.
+3. **Зберегти PDF…**, **Відкрити звіт** (HTML зі сторінками поруч) або **Вихід** для інших форматів.
+4. **Перекласти й перезібрати**: обрати провайдера (DeepL, Gemini, Claude, Ollama, OpenAI-сумісний,
+   Pseudo для перевірки верстки без API); праворуч з'явиться перезбірка перекладу з тією ж перевіркою.
+
+Вкладка **Переклад** (CAT): сітка сегментів, редактор з тегами `{1}жирне{/1}` і `{2/}`, TM, терміни,
+історія сегмента, режим B (накладення в ті самі рамки PDF), екрани **Блоки** (що перекладати і чому),
+**Версії** (відкат), **Препрес-перевірка**; блок на сторінці можна пересунути або змінити його розмір.
 
 <p align="center"><img src="docs/img/gui-blocks.png" width="820" alt="Екран «Блоки»: рішення перекладати, уточнити чи залишити, з причиною й оцінкою класифікатора"></p>
 
@@ -128,6 +151,13 @@ Gemini, Claude, локальні моделі, Trados чи memoQ) бачать �
 ### Командний рядок
 
 ```powershell
+# головний сценарій: перезібрати й перевірити (report.rebuilt.pdf + report.rebuilt.check.html)
+tdcat rebuild report.pdf
+# перекласти й перезібрати переклад з тією самою перевіркою (report.uk.pdf + звіт)
+tdcat rebuild report.pdf -p deepl --to uk
+# інший вихід з того самого розбору
+tdcat rebuild scan.pdf -f docx
+
 # структура документа й класифікація блоків
 tdcat info report.pdf --blocks
 
@@ -144,15 +174,14 @@ tdcat translate contract.docx -p ollama:qwen3:14b --glossary 1,3
 
 # режим A і кілька виходів з одного перекладу
 tdcat translate report.pdf -p deepl --mode A --also docx,pptx-fixed,png
-tdcat rebuild report.pdf -f docx-fixed      # pdf-a | pdf-b | docx | docx-fixed | pptx-fixed | png | jpg | typ | pdf-ocr | pdf-x | pdf-cmyk
+tdcat rebuild report.pdf --use-translation -f docx-fixed   # pdf-a | pdf-b | docx | docx-fixed | pptx-fixed | png | jpg | typ | pdf-ocr | pdf-x | pdf-cmyk
 
 # скани: OCR автоматично (PaddleOCR-VL → Windows OCR → Tesseract → візуальна модель) або вибір рушія
 tdcat translate scan.pdf -p gemini --ocr vision --also pdf-ocr
 tdcat --ocr paddle --paddle-url http://127.0.0.1:8080 translate scan.pdf -p deepl --mode A
 
-# перезбірка без перекладу: скан → текстовий DOCX, чистий PDF з перетіканням
-tdcat rebuild scan.pdf -f docx --source
-tdcat rebuild report.pdf -f pdf-a --source
+# використати збережений переклад (без нового перекладу)
+tdcat rebuild report.pdf --use-translation -f docx-fixed
 
 # препрес
 tdcat preflight report.uk.pdf --bleed 3
@@ -314,7 +343,8 @@ CI збирає й тестує на Windows і Linux; тег `v*` публік�
 ## Ліцензія
 
 MIT або Apache-2.0 на вибір. PDFium (BSD-3/Apache-2.0) завантажується як окрема DLL, Typst (Apache-2.0)
-вбудовано. AGPL-компонентів (MuPDF, PyMuPDF) немає; Ghostscript не постачається і запускається лише як
+вбудовано, шрифти PT Serif і PT Sans (ParaType, SIL Open Font License 1.1) вбудовано в програму, текст
+ліцензії в `assets/fonts/OFL.txt`. AGPL-компонентів (MuPDF, PyMuPDF) немає; Ghostscript не постачається і запускається лише як
 окрема програма, якщо користувач його встановив, тож закритий дистрибутив можливий без комерційних ліцензій.
 
 Автор: **Євгеній Хань** (Yevhenii Khan).
@@ -323,15 +353,21 @@ MIT або Apache-2.0 на вибір. PDFium (BSD-3/Apache-2.0) заванта�
 
 ## English summary
 
-**td.cat** translates PDF, DOCX and PPTX while keeping the layout. It is a native Windows application
+**td.cat** rebuilds PDF, scans, DOCX and PPTX into a clean new layout and verifies the result: every
+heading, paragraph, list item, table cell and caption present in reading order, figures kept, nothing
+outside the page, no headings stranded at a page end, and two independent builds byte-identical
+(bundled PT Serif/PT Sans fonts, embedded Typst, no timestamps). Original and rebuild are shown side by
+side with an HTML report. Translation is an optional step: "Translate and rebuild" translates the text
+and rebuilds the translation in the same layout with the same checks. It is a native Windows application
 written in Rust (egui GUI, CLI and an MCP server) with a CAT core.
+
+- **Main workflow:** `tdcat rebuild file` → `file.rebuilt.pdf` and `file.rebuilt.check.html` (exit code 2
+  when the check fails); `tdcat rebuild file -p deepl --to uk` translates first.
 
 - **Two PDF modes:** mode A rebuilds the document from the IR through an embedded Typst compiler
   (reflow, Ukrainian hyphenation, tables, figures cut from the translated overlay, new pages when the
   text grows); mode B overlays the translation in the original boxes. One IR also yields an editable
   DOCX, fixed-layout DOCX/PPTX, PNG/JPEG pages and Typst source.
-- **Rebuild without translation:** the same pipeline for the original text (clean reflowed PDF,
-  scan → text PDF/DOCX/PPTX, format conversion): Output → Without translation, `tdcat rebuild --source`.
 - **Scans and print:** OCR through PaddleOCR-VL-1.8 (layout boxes, labels, reading order, tables;
   served over HTTP, see docs/paddleocr-vl.md), Windows OCR, Tesseract or a vision model, background-matched cover
   for scanned text, searchable PDF; preflight, bleed, CMYK and PDF/X-3 through Ghostscript.
@@ -353,7 +389,8 @@ written in Rust (egui GUI, CLI and an MCP server) with a CAT core.
   hash-chained audit log.
 - **QA:** hard gates (tags, locked blocks, quotes, empty, positions, glyphs, re-parse, locked-block
   pixels) and soft checks (SSIM of graphics, numbers, terms, punctuation), with JSON and HTML reports.
-- **GUI:** mode A/B switch, output menu, zoomable preview with drag-to-move and resize of blocks,
+- **GUI:** main Rebuild screen (original | rebuild, verdict, save PDF, report, translate and rebuild);
+  Translation tab with segments, mode A/B switch, output menu, zoomable preview with drag-to-move and resize of blocks,
   undo/redo, block review with classifier reasons, version history with rollback, preflight.
 
 Download the Windows build from [Releases](https://github.com/yevheniikhan/td.cat/releases), unzip and
